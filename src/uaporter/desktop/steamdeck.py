@@ -35,7 +35,7 @@ if command -v gamescope >/dev/null 2>&1; then
     exec gamescope -W 1280 -H 800 -r 60 -f -- "$BIN_PATH" {flags_str} "$@"
 else
     echo "[UAPorter] Launching native Linux player..."
-    exec "$BIN_PATH" {flags_str} "$@"
+    exec "$BIN_PATH" -screen-fullscreen 1 -screen-width 1280 -screen-height 720 {flags_str} "$@"
 fi
 """
 

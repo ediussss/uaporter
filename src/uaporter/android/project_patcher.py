@@ -18,10 +18,14 @@ def get_essential_packages_for_unity(unity_version: UnityVersion | None, is_urp:
         # TextCore was introduced in Unity 2018.3. TMP 1.4.1 requires TextCore (CS0246).
         # TMP 1.2.4 is the official bundled release for Unity 2018.1 and 2018.2.
         tmp_version = "1.2.4" if unity_version.minor <= 2 else "1.4.1"
-        return {
+        pkgs = {
             "com.unity.textmeshpro": tmp_version,
             "com.unity.postprocessing": "2.1.7",
         }
+        if is_urp:
+            pkgs["com.unity.render-pipelines.lightweight"] = "2.0.8-preview"
+            pkgs["com.unity.render-pipelines.core"] = "2.0.8-preview"
+        return pkgs
     if unity_version.major == 2019:
         pkgs = {
             "com.unity.ugui": "1.0.0",
@@ -87,14 +91,16 @@ def is_urp_project(project_path: Path, original_data_dir: Path | None = None) ->
         managed = original_data_dir / "Managed"
         if managed.is_dir():
             for dll in managed.glob("*.dll"):
-                if "renderpipelines.universal" in dll.name.lower():
+                lower = dll.name.lower()
+                if "renderpipelines.universal" in lower or "renderpipelines.lightweight" in lower:
                     return True
 
     # 2. Check project Assets for URP assemblies
     assets = project_path / "Assets"
     if assets.is_dir():
         for dll in assets.rglob("*.dll"):
-            if "renderpipelines.universal" in dll.name.lower():
+            lower = dll.name.lower()
+            if "renderpipelines.universal" in lower or "renderpipelines.lightweight" in lower:
                 return True
 
     # 3. Check GraphicsSettings.asset or QualitySettings.asset
@@ -103,7 +109,7 @@ def is_urp_project(project_path: Path, original_data_dir: Path | None = None) ->
         if settings_file.is_file():
             try:
                 content = settings_file.read_text(encoding="utf-8", errors="ignore")
-                if "UniversalRenderPipeline" in content:
+                if "UniversalRenderPipeline" in content or "LightweightRenderPipeline" in content:
                     return True
                 m = re.search(r"m_CustomRenderPipeline:\s*\{fileID:\s*(-?\d+)", content)
                 if m and m.group(1) not in ("0", "-1"):
@@ -157,6 +163,10 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
         from ..scanner.version_detector import detect_unity_version
         unity_version = detect_unity_version(original_data_dir.parent, original_data_dir)
 
+    # 0. Sanitize render pipeline settings in GraphicsSettings.asset before URP detection
+    rp_patches = sanitize_render_pipeline_settings(project_path)
+    patches.extend(rp_patches)
+
     is_urp = is_urp_project(project_path, original_data_dir)
     essential_packages = get_essential_packages_for_unity(unity_version, is_urp=is_urp)
     updated_manifest = False
@@ -166,6 +176,13 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
             del deps["com.unity.ugui"]
             updated_manifest = True
             patches.append("Removed incompatible com.unity.ugui dependency for Unity 2018")
+
+    if not is_urp:
+        for rp_pkg in ("com.unity.render-pipelines.universal", "com.unity.render-pipelines.lightweight"):
+            if rp_pkg in deps:
+                del deps[rp_pkg]
+                updated_manifest = True
+                patches.append(f"Removed unused {rp_pkg} from manifest for non-URP project")
 
     for pkg, ver in essential_packages.items():
         if pkg not in deps or (
@@ -262,6 +279,11 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
     remapped = remap_package_guids(project_path, extracted_tmp_guids, extracted_pp_guids, extracted_urp_guids)
     if remapped > 0:
         patches.append(f"Remapped {remapped} scenes/prefabs to official package component GUIDs")
+
+    # Normalize invalid type: 2 references across ProjectSettings, Assets, and Packages
+    norm_count = normalize_asset_reference_types(project_path)
+    if norm_count > 0:
+        patches.append(f"Normalized {norm_count} files with invalid type: 2 asset references to type: 3")
 
     # 3. Copy third-party managed plugins from original game Managed/ into Assets/Plugins/Managed/
     managed_src = original_data_dir / "Managed"
@@ -379,6 +401,14 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
     dummy_shader_patches = sanitize_dummy_shaders(project_path, is_urp=is_urp)
     patches.extend(dummy_shader_patches)
 
+    # 19. Sanitize render pipeline settings in GraphicsSettings.asset
+    rp_patches = sanitize_render_pipeline_settings(project_path)
+    patches.extend(rp_patches)
+
+    # 20. Patch input systems (Rewired, platform checks, splash screen fallbacks)
+    input_patches = patch_input_systems(project_path)
+    patches.extend(input_patches)
+
     # Package resolution can populate or replace Library/PackageCache during
     # preparation. Run the SRP override again after every project patch so
     # the final manifest points at the sanitized local package copies.
@@ -412,6 +442,7 @@ def sanitize_render_pipeline_package_apis(
             if package_name in {
                 "com.unity.render-pipelines.core",
                 "com.unity.render-pipelines.universal",
+                "com.unity.render-pipelines.lightweight",
             }:
                 # Prefer an existing local override over a generated cache
                 # copy. It is the durable source Unity must import.
@@ -422,6 +453,20 @@ def sanitize_render_pipeline_package_apis(
     package_dirs = list(package_dirs_by_name.values())
     if not package_dirs:
         return []
+
+    patches: list[str] = []
+
+    # Patch outdated asmdef references in packages (e.g. LWRP 2018 referencing com.unity.postprocessing.Runtime)
+    for package_dir in package_dirs:
+        for asmdef_file in package_dir.rglob("*.asmdef"):
+            try:
+                asmdef_text = asmdef_file.read_text(encoding="utf-8")
+                if "com.unity.postprocessing.Runtime" in asmdef_text:
+                    asmdef_text = asmdef_text.replace("com.unity.postprocessing.Runtime", "Unity.Postprocessing.Runtime")
+                    asmdef_file.write_text(asmdef_text, encoding="utf-8")
+                    patches.append(f"Patched asmdef reference in {asmdef_file.name}")
+            except Exception:
+                pass
 
     interface_needs_dependencies = False
     for package_dir in package_dirs:
@@ -440,7 +485,6 @@ def sanitize_render_pipeline_package_apis(
         if interface_needs_dependencies:
             break
 
-    patches: list[str] = []
     embedded_packages = project_path / "UAPorterPackages"
     embedded_packages.mkdir(parents=True, exist_ok=True)
     local_package_paths: dict[str, str] = {}
@@ -667,6 +711,10 @@ def remap_package_guids(
         list(assets_dir.rglob("*.unity"))
         + list(assets_dir.rglob("*.prefab"))
         + list(assets_dir.rglob("*.asset"))
+        + list(assets_dir.rglob("*.mat"))
+        + list(assets_dir.rglob("*.anim"))
+        + list(assets_dir.rglob("*.controller"))
+        + list(assets_dir.rglob("*.overrideController"))
     )
 
     # Dynamic discovery pass: discover any unexpected DLL GUIDs tied to known class fileIDs
@@ -769,23 +817,119 @@ def remap_package_guids(
             content
         )
 
-        # Ensure package materials referenced by GUID use type: 3 (package asset)
-        content = re.sub(
-            r"(\{fileID:\s*2100000,\s*guid:\s*(?:a97c105638bdf8b4a8650670310a4cd3|9dfc825aed78fcd4ba02077103263b40),\s*type:\s*)2(\s*\})",
-            r"\g<1>3\g<2>",
-            content
-        )
+        # Universal Asset Reference Normalization:
+        # AssetRipper frequently serializes cross-file dependencies (Sprites, Textures, Materials,
+        # Meshes, AudioClips, ScriptableObjects, AnimationClips) with type: 2 (built-in resource).
+        # Unity resolves type: 2 only against internal engine resource tables; non-built-in GUIDs
+        # fail to resolve and silently become null, causing runtime black screens and NullReferenceExceptions.
+        def _normalize_ref_type(m: re.Match) -> str:
+            g = m.group(2).lower()
+            if g in ("0000000000000000f000000000000000", "0000000000000000e000000000000000", "00000000000000000000000000000000"):
+                return m.group(0)
+            return f"{m.group(1)}3{m.group(3)}"
 
-        # Ensure compute shaders (7200000) and shaders (4800000) referenced by GUID use type: 3 (imported external asset)
-        # Unity throws 'Failed to load ... because it was serialized with a newer version of Unity' if type: 2 is used
-        content = re.sub(r"(\{fileID:\s*7200000,\s*guid:\s*[0-9a-fA-F]{32},\s*type:\s*)2(\s*\})", r"\g<1>3\g<2>", content)
-        content = re.sub(r"(\{fileID:\s*4800000,\s*guid:\s*[0-9a-fA-F]{32},\s*type:\s*)2(\s*\})", r"\g<1>3\g<2>", content)
+        content = re.sub(
+            r"(\{fileID:\s*-?\d+,\s*guid:\s*([0-9a-fA-F]{32}),\s*type:\s*)2(\s*\})",
+            _normalize_ref_type,
+            content,
+        )
 
         if content != orig_content:
             file_path.write_text(content, encoding="utf-8")
             remapped_files += 1
 
     return remapped_files
+
+
+def normalize_asset_reference_types(project_path: Path) -> int:
+    """Normalize invalid type: 2 (built-in resource) references to type: 3 (project asset),
+    while preserving type: 2 for native serialized .asset / ScriptableObject assets.
+
+    AssetRipper frequently serializes cross-file asset dependencies (Sprites, Textures,
+    Shaders, AudioClips, MonoScripts) with type: 2.
+    At runtime and build time, Unity resolves type: 2 exclusively against built-in
+    engine resources; non-built-in GUIDs fail to resolve and silently become null,
+    causing black screens (empty UI / sprites), broken render pipelines, and
+    NullReferenceExceptions in UpdateMaterial / SetAlpha.
+    However, serialized Unity objects (.asset files containing ScriptableObjects / MonoBehaviours)
+    use NativeFormatImporter and must retain type: 2 in scenes and prefabs.
+    """
+    import re
+    builtin_guids = {
+        "0000000000000000f000000000000000",
+        "0000000000000000e000000000000000",
+        "00000000000000000000000000000000",
+    }
+
+    # Map project GUIDs to their file extension and importer type from .meta files
+    meta_info: dict[str, tuple[str, str]] = {}
+    search_dirs = [project_path / "Assets", project_path / "ProjectSettings", project_path / "Packages"]
+    for s_dir in search_dirs:
+        if not s_dir.is_dir():
+            continue
+        for meta_file in s_dir.rglob("*.meta"):
+            try:
+                txt = meta_file.read_text(encoding="utf-8", errors="ignore")
+                gm = re.search(r"guid:\s*([0-9a-fA-F]{32})", txt)
+                if gm:
+                    guid = gm.group(1).lower()
+                    target_name = meta_file.stem
+                    target_ext = Path(target_name).suffix.lower()
+                    im = re.search(r"(\w+Importer):", txt)
+                    importer = im.group(1) if im else ""
+                    meta_info[guid] = (target_ext, importer)
+            except Exception:
+                continue
+
+    pattern = re.compile(r'(\{fileID:\s*(-?\d+),\s*guid:\s*([0-9a-fA-F]{32}),\s*type:\s*)([23])(\s*\})')
+
+    target_extensions = {".unity", ".prefab", ".asset", ".mat", ".anim", ".controller", ".overridecontroller"}
+    modified_files = 0
+    for s_dir in search_dirs:
+        if not s_dir.is_dir():
+            continue
+        for f_path in s_dir.rglob("*"):
+            if not f_path.is_file() or f_path.suffix.lower() not in target_extensions:
+                continue
+            try:
+                content = f_path.read_text(encoding="utf-8")
+            except Exception:
+                continue
+
+            def repl(m: re.Match) -> str:
+                fid = m.group(2)
+                g = m.group(3).lower()
+                current_type = m.group(4)
+                if g in builtin_guids:
+                    return m.group(0)
+
+                target_ext, importer = meta_info.get(g, ("", ""))
+                if target_ext == ".asset" or importer == "NativeFormatImporter":
+                    # ScriptableObjects and serialized objects in .asset files use type: 2
+                    expected_type = "2"
+                elif importer in {
+                    "MonoImporter", "TextureImporter", "AudioImporter",
+                    "ShaderImporter", "ComputeShaderImporter", "PluginImporter", "TrueTypeFontImporter"
+                } or target_ext in {".cs", ".png", ".jpg", ".shader", ".compute", ".dll", ".ogg", ".wav", ".ttf"}:
+                    expected_type = "3"
+                elif fid in {"11500000", "21300000", "2800000", "8300000", "4800000", "7200000", "12800000"}:
+                    expected_type = "3"
+                else:
+                    expected_type = "3"
+
+                if current_type != expected_type:
+                    return f"{m.group(1)}{expected_type}{m.group(5)}"
+                return m.group(0)
+
+            new_content, count = pattern.subn(repl, content)
+            if count > 0 and new_content != content:
+                try:
+                    f_path.write_text(new_content, encoding="utf-8")
+                    modified_files += 1
+                except Exception:
+                    pass
+
+    return modified_files
 
 
 def restore_textmeshpro_shaders(project_path: Path) -> list[str]:
@@ -1163,6 +1307,36 @@ void {k}(uint3 id : SV_DispatchThreadID)
 
             patches.append(f"Converted ComputeShader asset to native shader: {compute_file.name} ({len(kernels)} kernels)")
 
+    # Ensure all kernels queried by C# code exist in .compute shaders (preventing ArgumentException on FindKernel)
+    scripts_dir = project_path / "Assets" / "Scripts"
+    referenced_kernels: set[str] = set()
+    if scripts_dir.is_dir():
+        for cs_file in scripts_dir.rglob("*.cs"):
+            try:
+                cs_text = cs_file.read_text(encoding="utf-8", errors="ignore")
+                for m in re.finditer(r'FindKernel\s*\(\s*"([^"]+)"\s*\)', cs_text):
+                    referenced_kernels.add(m.group(1))
+            except Exception:
+                pass
+
+    if referenced_kernels:
+        for compute_file in assets_dir.rglob("*.compute"):
+            try:
+                txt = compute_file.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                continue
+
+            existing_kernels = set(re.findall(r'#pragma\s+kernel\s+([A-Za-z0-9_]+)', txt))
+            missing = referenced_kernels - existing_kernels
+            if missing:
+                append_lines = []
+                for k in sorted(missing):
+                    append_lines.append(f"#pragma kernel {k}")
+                    append_lines.append(f"[numthreads(8, 8, 1)]\nvoid {k}(uint3 id : SV_DispatchThreadID)\n{{\n    // Healed kernel stub for {k}\n}}\n")
+                new_txt = txt.rstrip() + "\n\n" + "\n".join(append_lines)
+                compute_file.write_text(new_txt, encoding="utf-8")
+                patches.append(f"Healed missing compute kernels in {compute_file.name}: {', '.join(sorted(missing))}")
+
     return patches
 
 
@@ -1490,7 +1664,15 @@ def sanitize_dummy_shaders(project_path: Path, is_urp: bool = False) -> list[str
         if "DummyShaderTextExporter" not in content:
             continue
 
-        if is_urp:
+        has_urp_package = True
+        manifest_p = project_path / "Packages" / "manifest.json"
+        if manifest_p.is_file():
+            try:
+                has_urp_package = "com.unity.render-pipelines.universal" in manifest_p.read_text(encoding="utf-8")
+            except Exception:
+                pass
+
+        if is_urp and has_urp_package:
             if 'Tags { "LightMode"' not in content:
                 m_sub = re.search(r'SubShader\s*\{', content)
                 if m_sub:
@@ -1518,8 +1700,189 @@ def sanitize_dummy_shaders(project_path: Path, is_urp: bool = False) -> list[str
     return patches
 
 
+def sanitize_render_pipeline_settings(project_path: Path) -> list[str]:
+    """Sanitize custom render pipeline references in GraphicsSettings and QualitySettings.
+
+    If a custom render pipeline asset is missing, corrupt, serialized with invalid type: 2,
+    or has an unresolved script (e.g. missing LWRP/URP package), Unity's render loop fails
+    to initialize, producing a permanent black screen. When invalid, resets to {fileID: 0}
+    to safely fall back to the built-in render pipeline.
+    """
+    import re
+    patches: list[str] = []
+    graphics_settings = project_path / "ProjectSettings" / "GraphicsSettings.asset"
+    if not graphics_settings.is_file():
+        return patches
+
+    try:
+        content = graphics_settings.read_text(encoding="utf-8")
+    except Exception:
+        return patches
+
+    m = re.search(r"m_CustomRenderPipeline:\s*\{fileID:\s*(-?\d+)(?:,\s*guid:\s*([0-9a-fA-F]{32}))?(?:,\s*type:\s*(\d+))?\}", content)
+    if not m:
+        return patches
+
+    fid = m.group(1)
+    guid = m.group(2)
+    ref_type = m.group(3)
+
+    if fid not in ("0", "-1") and guid:
+        # Check if the pipeline asset exists
+        asset_found = False
+        asset_file = None
+        for meta_file in project_path.rglob(f"*.meta"):
+            try:
+                if f"guid: {guid}" in meta_file.read_text(encoding="utf-8", errors="ignore"):
+                    asset_file = meta_file.with_suffix("")
+                    asset_found = True
+                    break
+            except Exception:
+                continue
+
+        is_pipeline_broken = not asset_found
+        if asset_found and asset_file and asset_file.is_file():
+            try:
+                asset_text = asset_file.read_text(encoding="utf-8", errors="ignore")
+                m_script = re.search(r"m_Script:\s*\{fileID:\s*-?\d+,\s*guid:\s*([0-9a-fA-F]{32})", asset_text)
+                if m_script:
+                    script_guid = m_script.group(1)
+                    script_found = any(
+                        f"guid: {script_guid}" in mf.read_text(encoding="utf-8", errors="ignore")
+                        for mf in project_path.rglob("*.meta")
+                    )
+                    if not script_found:
+                        is_pipeline_broken = True
+            except Exception:
+                pass
+
+        if is_pipeline_broken:
+            content = re.sub(
+                r"m_CustomRenderPipeline:\s*\{[^}]+\}",
+                "m_CustomRenderPipeline: {fileID: 0}",
+                content
+            )
+            graphics_settings.write_text(content, encoding="utf-8")
+            patches.append("Reset broken custom render pipeline in GraphicsSettings.asset to built-in pipeline")
+        elif ref_type == "2":
+            content = re.sub(
+                r"(m_CustomRenderPipeline:\s*\{fileID:\s*-?\d+,\s*guid:\s*[0-9a-fA-F]{32},\s*type:\s*)2(\})",
+                r"\g<1>3\g<2>",
+                content
+            )
+            graphics_settings.write_text(content, encoding="utf-8")
+            patches.append("Normalized custom render pipeline reference to type: 3 in GraphicsSettings.asset")
+
+    return patches
 
 
+def patch_input_systems(project_path: Path) -> list[str]:
+    """Patch third-party input plugins (such as Rewired) for Linux Standalone and Android compatibility.
+
+    Decompiled Windows games frequently have hardcoded Windows platform checks (e.g.
+    `platform = Platform.Windows`) and rely on Windows-only P/Invoke DLLs (Rewired_Windows.dll,
+    user32.dll). On Linux and Android, this causes Rewired to fail initialization, leaving
+    `ReInput.players` null and throwing unhandled NullReferenceExceptions in scene 0 Update() loops.
+    """
+    import re
+    patches: list[str] = []
+    assets_dir = project_path / "Assets"
+    if not assets_dir.is_dir():
+        return patches
+
+    # 1. Force alwaysUseUnityInput in scenes and prefabs
+    unity_input_patched = 0
+    for scene_or_prefab in list(assets_dir.rglob("*.unity")) + list(assets_dir.rglob("*.prefab")):
+        try:
+            txt = scene_or_prefab.read_text(encoding="utf-8")
+            if "alwaysUseUnityInput: 0" in txt:
+                new_txt = txt.replace("alwaysUseUnityInput: 0", "alwaysUseUnityInput: 1")
+                scene_or_prefab.write_text(new_txt, encoding="utf-8")
+                unity_input_patched += 1
+        except Exception:
+            pass
+    if unity_input_patched > 0:
+        patches.append(f"Forced alwaysUseUnityInput in {unity_input_patched} scenes/prefabs")
+
+    # 2. Fix Rewired InputManager.cs platform detection
+    for cs_file in assets_dir.rglob("*.cs"):
+        try:
+            cs_text = cs_file.read_text(encoding="utf-8")
+            if "class InputManager : InputManager_Base" in cs_text or "InputManager_Base" in cs_text:
+                if "platform = Platform.Windows;" in cs_text:
+                    replacement = (
+                        "#if UNITY_STANDALONE_LINUX\n"
+                        "\t\t\tplatform = Platform.Linux;\n"
+                        "#elif UNITY_ANDROID\n"
+                        "\t\t\tplatform = Platform.Android;\n"
+                        "#elif UNITY_STANDALONE_OSX\n"
+                        "\t\t\tplatform = Platform.OSX;\n"
+                        "#else\n"
+                        "\t\t\tplatform = Platform.Windows;\n"
+                        "#endif"
+                    )
+                    new_cs_text = cs_text.replace("platform = Platform.Windows;", replacement)
+                    cs_file.write_text(new_cs_text, encoding="utf-8")
+                    patches.append(f"Patched cross-platform detection in {cs_file.name}")
+        except Exception:
+            pass
+
+    # 3. Disable Windows P/Invoke plugin on Linux/Android targets
+    for meta_file in assets_dir.rglob("Rewired_Windows.dll.meta"):
+        try:
+            meta_text = meta_file.read_text(encoding="utf-8")
+            if "Any:\n    second:\n      enabled: 1" in meta_text or "Any: \n    second:\n      enabled: 1" in meta_text or "enabled: 1" in meta_text:
+                meta_text = re.sub(
+                    r"(Any:\s*\n\s*second:\s*\n\s*enabled:\s*)1",
+                    r"\g<1>0",
+                    meta_text
+                )
+                meta_file.write_text(meta_text, encoding="utf-8")
+                patches.append("Disabled Rewired_Windows.dll from non-Windows builds")
+        except Exception:
+            pass
+
+    # 4. Null-safe splash screen input checks
+    for cs_file in assets_dir.rglob("*Warning*.cs"):
+        try:
+            txt = cs_file.read_text(encoding="utf-8")
+            if "ReInput.players.GetPlayer(0)" in txt and "player.GetAnyButton()" in txt:
+                txt = re.sub(
+                    r"player\s*=\s*ReInput\.players\.GetPlayer\(0\);",
+                    "if (ReInput.isReady && ReInput.players != null) { player = ReInput.players.GetPlayer(0); }",
+                    txt
+                )
+                txt = re.sub(
+                    r"if\s*\(\s*player\.GetAnyButton\(\)\s*\)",
+                    "if ((player != null && player.GetAnyButton()) || Input.anyKeyDown || (Input.touchCount > 0 && Input.GetTouch(0).phase == TouchPhase.Began))",
+                    txt
+                )
+                cs_file.write_text(txt, encoding="utf-8")
+                patches.append(f"Added null-safe and universal input fallback to {cs_file.name}")
+        except Exception:
+            pass
+
+    # 5. Guard Rewired ExternalTools Windows platform references
+    for cs_file in assets_dir.rglob("*.cs"):
+        try:
+            txt = cs_file.read_text(encoding="utf-8")
+            if "Rewired.Utils.Platforms.Windows" in txt:
+                orig = txt
+                txt = txt.replace(
+                    "using Rewired.Utils.Platforms.Windows;",
+                    "#if UNITY_STANDALONE_WIN\nusing Rewired.Utils.Platforms.Windows;\n#endif",
+                )
+                txt = txt.replace(
+                    "return Main.GetPlatformInitializer();",
+                    "#if UNITY_STANDALONE_WIN\n\t\t\treturn Main.GetPlatformInitializer();\n#else\n\t\t\treturn null;\n#endif",
+                )
+                if txt != orig:
+                    cs_file.write_text(txt, encoding="utf-8")
+                    patches.append(f"Guarded Windows P/Invoke calls in {cs_file.name}")
+        except Exception:
+            pass
+
+    return patches
 
 
 def unify_text_layout_system(project_path: Path) -> list[str]:
@@ -2604,12 +2967,121 @@ namespace UAPorter.Runtime
         private static void InstallRenderingSafety()
         {
             SceneManager.sceneLoaded += OnSceneLoaded;
-            DisableUnsupportedPostProcessing();
+            ApplyUniversalSafetyPatches();
         }
 
         private static void OnSceneLoaded(Scene scene, LoadSceneMode mode)
         {
+            ApplyUniversalSafetyPatches();
+        }
+
+        private static void ApplyUniversalSafetyPatches()
+        {
+            EnsureValidResolution();
+            EnsureActiveCamera();
+            HealTextMeshProMaterials();
+            EnforceRewiredUnityInput();
             DisableUnsupportedPostProcessing();
+        }
+
+        private static void EnsureValidResolution()
+        {
+            if (Screen.width <= 1 || Screen.height <= 1)
+            {
+                Screen.SetResolution(1280, 720, false);
+            }
+        }
+
+        private static void EnsureActiveCamera()
+        {
+            if (Camera.main == null && Camera.allCamerasCount == 0)
+            {
+                foreach (Camera cam in Resources.FindObjectsOfTypeAll<Camera>())
+                {
+                    if (cam != null && cam.gameObject != null && cam.gameObject.scene.isLoaded)
+                    {
+                        cam.gameObject.SetActive(true);
+                        cam.enabled = true;
+                        return;
+                    }
+                }
+            }
+        }
+
+        private static void HealTextMeshProMaterials()
+        {
+            foreach (MonoBehaviour mb in Resources.FindObjectsOfTypeAll<MonoBehaviour>())
+            {
+                if (mb == null) continue;
+                Type t = mb.GetType();
+                string tName = t.Name;
+                if (tName == "TextMeshPro" || tName == "TextMeshProUGUI" || tName == "TMP_SubMeshUI")
+                {
+                    try
+                    {
+                        PropertyInfo matProp = t.GetProperty("fontSharedMaterial");
+                        if (matProp == null) matProp = t.GetProperty("sharedMaterial");
+                        if (matProp != null && matProp.GetValue(mb, null) == null)
+                        {
+                            PropertyInfo fontProp = t.GetProperty("font");
+                            if (fontProp != null)
+                            {
+                                object font = fontProp.GetValue(mb, null);
+                                if (font != null)
+                                {
+                                    PropertyInfo fontMatProp = font.GetType().GetProperty("material");
+                                    if (fontMatProp != null)
+                                    {
+                                        object fontMat = fontMatProp.GetValue(font, null);
+                                        if (fontMat != null)
+                                        {
+                                            matProp.SetValue(mb, fontMat, null);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception) {}
+                }
+            }
+        }
+
+        private static void EnforceRewiredUnityInput()
+        {
+            foreach (MonoBehaviour mb in Resources.FindObjectsOfTypeAll<MonoBehaviour>())
+            {
+                if (mb == null) continue;
+                Type t = mb.GetType();
+                if (t.Namespace != null && t.Namespace.StartsWith("Rewired") && t.Name == "InputManager")
+                {
+                    try
+                    {
+                        FieldInfo udField = t.GetField("_userData", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        if (udField != null)
+                        {
+                            object ud = udField.GetValue(mb);
+                            if (ud != null)
+                            {
+                                FieldInfo cvField = ud.GetType().GetField("configVars", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                                if (cvField != null)
+                                {
+                                    object cv = cvField.GetValue(ud);
+                                    if (cv != null)
+                                    {
+                                        FieldInfo auiField = cv.GetType().GetField("alwaysUseUnityInput", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                                        if (auiField != null)
+                                        {
+                                            auiField.SetValue(cv, true);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch (Exception) {}
+                }
+            }
         }
 
         private void Awake()
@@ -2627,7 +3099,7 @@ namespace UAPorter.Runtime
             InitializeInputSystemShims();
             InitializeCoroutineSafety();
             InitializeNullPrevention();
-            DisableUnsupportedPostProcessing();
+            ApplyUniversalSafetyPatches();
         }
 
         private void InitializeInputSystemShims()

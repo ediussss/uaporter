@@ -939,3 +939,187 @@ PluginImporter:
     shader_text = dummy_shader.read_text(encoding="utf-8")
     assert 'Tags { "LightMode" = "Universal2D" }' in shader_text
     assert 'Fallback "Sprites/Default"' in shader_text
+
+
+def test_normalize_asset_reference_types(tmp_path: Path):
+    """Verify universal normalization of type: 2 references to type: 3 for project assets."""
+    from uaporter.android.project_patcher import normalize_asset_reference_types
+
+    proj = tmp_path / "RefProj"
+    assets_dir = proj / "Assets"
+    anim_dir = assets_dir / "Animations"
+    mat_dir = assets_dir / "Materials"
+    anim_dir.mkdir(parents=True)
+    mat_dir.mkdir(parents=True)
+
+    # 1. Animation clip with type: 2 sprite keyframes
+    anim_file = anim_dir / "Walk.anim"
+    anim_file.write_text("""%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!74 &7400000
+AnimationClip:
+  m_Curve:
+    - {fileID: 21300000, guid: a1b2c3d4e5f67890a1b2c3d4e5f67890, type: 2}
+    - {fileID: 10754, guid: 0000000000000000e000000000000000, type: 2}
+""", encoding="utf-8")
+
+    # 2. Material with type: 2 texture reference
+    mat_file = mat_dir / "Custom.mat"
+    mat_file.write_text("""%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!21 &2100000
+Material:
+  m_SavedProperties:
+    m_TexEnvs:
+    - _MainTex:
+        m_Texture: {fileID: 2800000, guid: 1234567890abcdef1234567890abcdef, type: 2}
+    - _BumpMap:
+        m_Texture: {fileID: 10300, guid: 0000000000000000f000000000000000, type: 2}
+""", encoding="utf-8")
+
+    # Add a .asset file (ScriptableObject) with NativeFormatImporter to verify type: 2 preservation
+    data_guid = "99999999999999999999999999999999"
+    (proj / "Assets" / "Data.asset").write_text("dummy", encoding="utf-8")
+    (proj / "Assets" / "Data.asset.meta").write_text(f"guid: {data_guid}\nNativeFormatImporter:\n", encoding="utf-8")
+    scene_file = proj / "Assets" / "Main.unity"
+    scene_file.write_text(f"_data: {{fileID: 11400000, guid: {data_guid}, type: 2}}\n", encoding="utf-8")
+
+    modified = normalize_asset_reference_types(proj)
+    assert modified == 2
+
+    # Check that project GUIDs became type: 3
+    anim_text = anim_file.read_text(encoding="utf-8")
+    assert "guid: a1b2c3d4e5f67890a1b2c3d4e5f67890, type: 3" in anim_text
+    # Check that engine builtin GUIDs remained type: 2
+    assert "guid: 0000000000000000e000000000000000, type: 2" in anim_text
+
+    mat_text = mat_file.read_text(encoding="utf-8")
+    assert "guid: 1234567890abcdef1234567890abcdef, type: 3" in mat_text
+    assert "guid: 0000000000000000f000000000000000, type: 2" in mat_text
+
+    # Check that ScriptableObject .asset retained type: 2
+    assert f"guid: {data_guid}, type: 2" in scene_file.read_text(encoding="utf-8")
+
+
+def test_sanitize_render_pipeline_settings(tmp_path: Path):
+    """Verify that broken render pipeline references are reset to built-in pipeline."""
+    from uaporter.android.project_patcher import sanitize_render_pipeline_settings
+
+    proj = tmp_path / "PipelineProj"
+    settings_dir = proj / "ProjectSettings"
+    settings_dir.mkdir(parents=True)
+
+    # GraphicsSettings pointing to nonexistent asset
+    gfx_file = settings_dir / "GraphicsSettings.asset"
+    gfx_file.write_text(
+        "m_CustomRenderPipeline: {fileID: 11400000, guid: deadbeefdeadbeefdeadbeefdeadbeef, type: 2}\n",
+        encoding="utf-8"
+    )
+
+    patches = sanitize_render_pipeline_settings(proj)
+    assert any("Reset broken custom render pipeline" in p for p in patches)
+    assert "m_CustomRenderPipeline: {fileID: 0}" in gfx_file.read_text(encoding="utf-8")
+
+
+def test_patch_input_systems(tmp_path: Path):
+    """Verify third-party input system healing (Rewired, platform checks, alwaysUseUnityInput, ExternalTools)."""
+    from uaporter.android.project_patcher import patch_input_systems
+
+    proj = tmp_path / "InputProj"
+    scenes_dir = proj / "Assets" / "Scenes"
+    plugins_dir = proj / "Assets" / "Plugins"
+    scripts_dir = proj / "Assets" / "Scripts"
+    for d in (scenes_dir, plugins_dir, scripts_dir):
+        d.mkdir(parents=True)
+
+    # 1. Scene with alwaysUseUnityInput: 0
+    scene = scenes_dir / "Menu.unity"
+    scene.write_text("  updateLoop: 1\n  alwaysUseUnityInput: 0\n", encoding="utf-8")
+
+    # 2. Rewired InputManager.cs with hardcoded Windows
+    im_cs = scripts_dir / "InputManager.cs"
+    im_cs.write_text("""namespace Rewired {
+    public sealed class InputManager : InputManager_Base {
+        protected override void DetectPlatform() {
+            platform = Platform.Windows;
+        }
+    }
+}""", encoding="utf-8")
+
+    # 3. Rewired_Windows.dll.meta
+    rw_meta = plugins_dir / "Rewired_Windows.dll.meta"
+    rw_meta.write_text("""PluginImporter:
+  platformData:
+  - first:
+      Any: 
+    second:
+      enabled: 1
+""", encoding="utf-8")
+
+    # 4. WarningScreenScript.cs with unsafe player button check
+    warn_cs = scripts_dir / "WarningScreenScript.cs"
+    warn_cs.write_text("""public class WarningScreenScript : MonoBehaviour {
+    Player player;
+    void Start() {
+        player = ReInput.players.GetPlayer(0);
+    }
+    void Update() {
+        if (player.GetAnyButton()) {
+            SceneManager.LoadScene("MainMenu");
+        }
+    }
+}""", encoding="utf-8")
+
+    # 5. ExternalTools.cs with Windows P/Invoke
+    ext_cs = scripts_dir / "ExternalTools.cs"
+    ext_cs.write_text("""using Rewired.Utils.Platforms.Windows;
+public class ExternalTools {
+    public object GetPlatformInitializer() {
+        return Main.GetPlatformInitializer();
+    }
+}""", encoding="utf-8")
+
+    patches = patch_input_systems(proj)
+    assert len(patches) >= 5
+
+    # Verifications
+    assert "alwaysUseUnityInput: 1" in scene.read_text(encoding="utf-8")
+    assert "#if UNITY_STANDALONE_LINUX" in im_cs.read_text(encoding="utf-8")
+    assert "enabled: 0" in rw_meta.read_text(encoding="utf-8")
+    warn_text = warn_cs.read_text(encoding="utf-8")
+    assert "ReInput.isReady && ReInput.players != null" in warn_text
+    assert "Input.anyKeyDown" in warn_text
+    ext_text = ext_cs.read_text(encoding="utf-8")
+    assert "#if UNITY_STANDALONE_WIN\nusing Rewired.Utils.Platforms.Windows;\n#endif" in ext_text
+    assert "#if UNITY_STANDALONE_WIN\n\t\t\treturn Main.GetPlatformInitializer();\n#else\n\t\t\treturn null;\n#endif" in ext_text
+
+
+def test_restore_compute_shaders_heals_missing_kernels(tmp_path: Path):
+    """Verify compute shader kernel healing when C# calls FindKernel for undeclared kernels."""
+    from uaporter.android.project_patcher import restore_compute_shaders
+
+    proj = tmp_path / "ComputeProj"
+    assets_dir = proj / "Assets"
+    scripts_dir = assets_dir / "Scripts"
+    shaders_dir = assets_dir / "Shaders"
+    scripts_dir.mkdir(parents=True)
+    shaders_dir.mkdir(parents=True)
+
+    # C# code looking for CSMain1
+    (scripts_dir / "Pipeline.cs").write_text("""
+        int k1 = computeShader.FindKernel("CSMain1");
+    """, encoding="utf-8")
+
+    # Compute shader only declaring CSMain
+    compute_file = shaders_dir / "PSXCompression.compute"
+    compute_file.write_text("""#pragma kernel CSMain
+[numthreads(8, 8, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID) {}
+""", encoding="utf-8")
+
+    patches = restore_compute_shaders(proj)
+    assert any("Healed missing compute kernels" in p for p in patches)
+
+    content = compute_file.read_text(encoding="utf-8")
+    assert "#pragma kernel CSMain1" in content
+    assert "void CSMain1(uint3 id : SV_DispatchThreadID)" in content
