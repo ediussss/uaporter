@@ -14,8 +14,12 @@ def get_essential_packages_for_unity(unity_version: UnityVersion | None, is_urp:
     if not unity_version or unity_version.major < 2018:
         return {}
     if unity_version.major == 2018:
+        # Unity 2018.1 and 2018.2 lack UnityEngine.TextCore (Glyph, GlyphMetrics, etc.)
+        # TextCore was introduced in Unity 2018.3. TMP 1.4.1 requires TextCore (CS0246).
+        # TMP 1.2.4 is the official bundled release for Unity 2018.1 and 2018.2.
+        tmp_version = "1.2.4" if unity_version.minor <= 2 else "1.4.1"
         return {
-            "com.unity.textmeshpro": "1.4.1",
+            "com.unity.textmeshpro": tmp_version,
             "com.unity.postprocessing": "2.1.7",
         }
     if unity_version.major == 2019:
@@ -1192,17 +1196,27 @@ def patch_runtime_script_layouts(project_path: Path) -> list[str]:
 
 
 def disable_resolution_dialog(project_path: Path) -> list[str]:
-    """Disable deprecated GTK resolution dialog in ProjectSettings.asset so legacy games launch without GTK2."""
+    """Disable deprecated GTK resolution dialog and clear invalid batchmode cursor in ProjectSettings.asset."""
+    import re
     patches: list[str] = []
     settings_file = project_path / "ProjectSettings" / "ProjectSettings.asset"
     if not settings_file.is_file():
         return patches
     try:
         content = settings_file.read_text(encoding="utf-8")
+        changed = False
         if "displayResolutionDialog: 1" in content:
             content = content.replace("displayResolutionDialog: 1", "displayResolutionDialog: 0")
-            settings_file.write_text(content, encoding="utf-8")
+            changed = True
             patches.append("Disabled deprecated resolution dialog in ProjectSettings.asset")
+        # AssetRipper exports defaultCursor referencing normal sprite textures (textureType: 0),
+        # which causes NullGfxDevice in headless batchmode to crash with SIGSEGV in Cursor.cpp Line 23.
+        if re.search(r'defaultCursor:\s*\{fileID:\s*[1-9]\d*', content):
+            content = re.sub(r'defaultCursor:\s*\{[^}]*\}', 'defaultCursor: {fileID: 0}', content)
+            changed = True
+            patches.append("Sanitized defaultCursor in ProjectSettings.asset to prevent batchmode crash")
+        if changed:
+            settings_file.write_text(content, encoding="utf-8")
     except Exception:
         pass
     return patches
@@ -2581,7 +2595,10 @@ namespace UAPorter.Runtime
     public class UAPorterRuntimeCompatibility : MonoBehaviour
     {
         private static UAPorterRuntimeCompatibility _instance;
-        public static UAPorterRuntimeCompatibility Instance => _instance;
+        public static UAPorterRuntimeCompatibility Instance
+        {
+            get { return _instance; }
+        }
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         private static void InstallRenderingSafety()
@@ -2656,7 +2673,7 @@ namespace UAPorter.Runtime
             {
                 // Only warn in editor or debug builds to avoid spam
 #if UNITY_EDITOR || DEBUG
-                UnityEngine.Debug.LogWarning($"GetComponentSafe<{typeof(T).Name}> returned null on {go.name}");
+                UnityEngine.Debug.LogWarning(string.Format("GetComponentSafe<{0}> returned null on {1}", typeof(T).Name, go.name));
 #endif
             }
             return component;
@@ -2679,7 +2696,7 @@ namespace UAPorter.Runtime
             }
             catch (Exception ex)
             {
-                UnityEngine.Debug.LogError($"Failed to start coroutine: {ex}");
+                UnityEngine.Debug.LogError(string.Format("Failed to start coroutine: {0}", ex));
                 return null;
             }
         }
@@ -2888,7 +2905,10 @@ namespace UAPorter.Editor
     /// </summary>
     public class UAPorterBuildValidator : IPreprocessBuildWithReport
     {
-        public int callbackOrder => 0; // Run early in the build process
+        public int callbackOrder
+        {
+            get { return 0; }
+        }
 
         public void OnPreprocessBuild(BuildReport report)
         {
@@ -2901,7 +2921,7 @@ namespace UAPorter.Editor
             }
             catch (Exception ex)
             {
-                UnityEngine.Debug.LogError($"[UAPorter] Build validation failed: {ex}");
+                UnityEngine.Debug.LogError(string.Format("[UAPorter] Build validation failed: {0}", ex));
                 // Don't fail the build unless it's critical
             }
         }
@@ -2960,7 +2980,7 @@ namespace UAPorter.Editor
                     if (plugin.Contains("/Plugins/Managed/"))
                         continue;
 
-                    UnityEngine.Debug.LogWarning($"[UAPorter] Native plugin detected: {plugin.Replace(UnityEngine.Application.dataPath, "Assets")}");
+                    UnityEngine.Debug.LogWarning(string.Format("[UAPorter] Native plugin detected: {0}", plugin.Replace(UnityEngine.Application.dataPath, "Assets")));
 
                     // Additional checks could go here
                 }
@@ -3001,7 +3021,7 @@ namespace UAPorter.Editor
                     // Check for WWW usage (should be UnityWebRequest)
                     if (content.Contains("new WWW(") || content.Contains("WWW("))
                     {
-                        UnityEngine.Debug.LogWarning($"[UAPorter] WWW usage detected in {script.Replace(UnityEngine.Application.dataPath, "Assets")} - consider migrating to UnityWebRequest");
+                        UnityEngine.Debug.LogWarning(string.Format("[UAPorter] WWW usage detected in {0} - consider migrating to UnityWebRequest", script.Replace(UnityEngine.Application.dataPath, "Assets")));
                     }
                     
                     // Check for obsolete PlayerPrefs methods

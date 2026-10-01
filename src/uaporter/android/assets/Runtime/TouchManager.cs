@@ -12,7 +12,10 @@ namespace UAPorter.Runtime
     public class TouchManager : MonoBehaviour
     {
         private static TouchManager _instance;
-        public static TouchManager Instance => _instance;
+        public static TouchManager Instance
+        {
+            get { return _instance; }
+        }
 
         [Header("UI Overlay Canvas")]
         public Canvas overlayCanvas;

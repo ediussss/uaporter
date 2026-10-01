@@ -27,10 +27,12 @@ namespace UAPorter.Editor
 
             Directory.CreateDirectory(Path.GetDirectoryName(outputPath) ?? "build");
 
-            UnityEngine.Debug.Log($"[UAPorter] Starting Headless Android Build -> {outputPath}");
+            UnityEngine.Debug.Log(string.Format("[UAPorter] Starting Headless Android Build -> {0}", outputPath));
 
             // Configure PlayerSettings for Android
+#if UNITY_2018_3_OR_NEWER
             EditorUserBuildSettings.buildAppBundle = false;
+#endif
             EditorUserBuildSettings.androidBuildSubtarget = MobileTextureSubtarget.Generic;
             EditorUserBuildSettings.androidBuildSystem = AndroidBuildSystem.Gradle;
 
@@ -58,12 +60,12 @@ namespace UAPorter.Editor
 
             if (summary.result == BuildResult.Succeeded)
             {
-                UnityEngine.Debug.Log($"[UAPorter] Android Build Succeeded: {summary.totalSize} bytes");
+                UnityEngine.Debug.Log(string.Format("[UAPorter] Android Build Succeeded: {0} bytes", summary.totalSize));
                 EditorApplication.Exit(0);
             }
             else
             {
-                UnityEngine.Debug.LogError($"[UAPorter] Android Build Failed with {summary.totalErrors} errors!");
+                UnityEngine.Debug.LogError(string.Format("[UAPorter] Android Build Failed with {0} errors!", summary.totalErrors));
                 EditorApplication.Exit(1);
             }
         }
@@ -84,7 +86,7 @@ namespace UAPorter.Editor
 
             Directory.CreateDirectory(Path.GetDirectoryName(outputPath) ?? "build");
 
-            UnityEngine.Debug.Log($"[UAPorter] Starting Headless Linux Standalone Build -> {outputPath}");
+            UnityEngine.Debug.Log(string.Format("[UAPorter] Starting Headless Linux Standalone Build -> {0}", outputPath));
 
             // Gather all active scenes
             EditorBuildSettingsScene[] scenes = EditorBuildSettings.scenes;
@@ -107,12 +109,12 @@ namespace UAPorter.Editor
 
             if (summary.result == BuildResult.Succeeded)
             {
-                UnityEngine.Debug.Log($"[UAPorter] Linux Build Succeeded: {summary.totalSize} bytes");
+                UnityEngine.Debug.Log(string.Format("[UAPorter] Linux Build Succeeded: {0} bytes", summary.totalSize));
                 EditorApplication.Exit(0);
             }
             else
             {
-                UnityEngine.Debug.LogError($"[UAPorter] Linux Build Failed with {summary.totalErrors} errors!");
+                UnityEngine.Debug.LogError(string.Format("[UAPorter] Linux Build Failed with {0} errors!", summary.totalErrors));
                 EditorApplication.Exit(1);
             }
         }

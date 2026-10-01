@@ -295,6 +295,10 @@ def test_get_essential_packages_for_unity():
     from uaporter.core.models import UnityVersion
     from uaporter.android.project_patcher import get_essential_packages_for_unity
 
+    p2018_early = get_essential_packages_for_unity(UnityVersion(2018, 2, 21, "f1"))
+    assert "com.unity.ugui" not in p2018_early
+    assert p2018_early.get("com.unity.textmeshpro") == "1.2.4"
+
     p2018 = get_essential_packages_for_unity(UnityVersion(2018, 4, 14, "f1"))
     assert "com.unity.ugui" not in p2018
     assert p2018.get("com.unity.textmeshpro") == "1.4.1"
@@ -440,18 +444,24 @@ def test_sanitize_render_pipeline_apis_preserves_local_override_on_rerun(
 
 
 def test_disable_resolution_dialog(tmp_path: Path):
-    """Test that displayResolutionDialog: 1 is changed to 0 in ProjectSettings.asset."""
+    """Test that displayResolutionDialog: 1 is changed to 0 and defaultCursor is sanitized in ProjectSettings.asset."""
     from uaporter.android.project_patcher import disable_resolution_dialog
 
     proj = tmp_path / "ResProj"
     ps_dir = proj / "ProjectSettings"
     ps_dir.mkdir(parents=True)
     ps_asset = ps_dir / "ProjectSettings.asset"
-    ps_asset.write_text("  displayResolutionDialog: 1\n  runInBackground: 1\n", encoding="utf-8")
+    ps_asset.write_text(
+        "  displayResolutionDialog: 1\n  runInBackground: 1\n  defaultCursor: {fileID: 2800000, guid: abc123def, type: 3}\n",
+        encoding="utf-8",
+    )
 
     patches = disable_resolution_dialog(proj)
     assert any("Disabled deprecated resolution dialog" in p for p in patches)
-    assert "displayResolutionDialog: 0" in ps_asset.read_text(encoding="utf-8")
+    assert any("Sanitized defaultCursor" in p for p in patches)
+    content = ps_asset.read_text(encoding="utf-8")
+    assert "displayResolutionDialog: 0" in content
+    assert "defaultCursor: {fileID: 0}" in content
 
 
 def test_harmonize_tmp_text_alignment(tmp_path: Path):
