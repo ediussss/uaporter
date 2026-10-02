@@ -73,6 +73,25 @@ def test_version_detection_from_binary(tmp_path: Path):
     assert str(ver) == "2019.3.15f1"
 
 
+def test_unity_5_version_detection_from_binary(tmp_path: Path):
+    game_dir = tmp_path / "ClassicGame"
+    game_dir.mkdir()
+    data_dir = game_dir / "ClassicGame_Data"
+    data_dir.mkdir()
+
+    ggm = data_dir / "globalgamemanagers"
+    header_bytes = b"\x00\x00\x00\x00" + b"5.6.7f1\x00" + b"\x00" * 50
+    ggm.write_bytes(header_bytes)
+
+    ver = detect_unity_version(game_dir, data_dir)
+    assert ver is not None
+    assert str(ver) == "5.6.7f1"
+    assert ver.major == 5
+    assert ver.minor == 6
+    assert ver.patch == 7
+
+
+
 def test_backend_mono(tmp_path: Path):
     game_dir = tmp_path / "MonoGame"
     game_dir.mkdir()

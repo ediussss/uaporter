@@ -193,6 +193,14 @@ def port(game_dir: Path, target: str, output: Path | None, force_decompile: bool
             output_bin_path=bin_dest,
         )
 
+        # Copy external configs (e.g. steam_appid.txt, .ini, .cfg) to output directory
+        import shutil
+        for item in game_dir.iterdir():
+            if item.is_file() and (item.name.lower() == "steam_appid.txt" or item.suffix.lower() in (".ini", ".cfg")):
+                dest_file = output / item.name
+                if not dest_file.exists():
+                    shutil.copy2(item, dest_file)
+
         generate_gamescope_wrapper(output, bin_dest.name)
         generate_desktop_entry(output, report.game_name, bin_dest)
         console.print(f"[bold green]✓ Native Linux build with compiled OpenGL/Vulkan shaders ready at: {output}[/bold green]")

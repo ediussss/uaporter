@@ -1,7 +1,9 @@
 using System;
 using System.IO;
 using UnityEditor;
+#if UNITY_2018_1_OR_NEWER
 using UnityEditor.Build.Reporting;
+#endif
 using UnityEngine;
 
 namespace UAPorter.Editor
@@ -57,6 +59,7 @@ namespace UAPorter.Editor
                 options = BuildOptions.None
             };
 
+#if UNITY_2018_1_OR_NEWER
             BuildReport report = BuildPipeline.BuildPlayer(buildOptions);
             BuildSummary summary = report.summary;
 
@@ -70,6 +73,19 @@ namespace UAPorter.Editor
                 UnityEngine.Debug.LogError(string.Format("[UAPorter] Android Build Failed with {0} errors!", summary.totalErrors));
                 EditorApplication.Exit(1);
             }
+#else
+            string error = BuildPipeline.BuildPlayer(buildOptions);
+            if (string.IsNullOrEmpty(error))
+            {
+                UnityEngine.Debug.Log("[UAPorter] Android Build Succeeded");
+                EditorApplication.Exit(0);
+            }
+            else
+            {
+                UnityEngine.Debug.LogError(string.Format("[UAPorter] Android Build Failed: {0}", error));
+                EditorApplication.Exit(1);
+            }
+#endif
         }
 
         public static void BuildLinux()
@@ -106,6 +122,7 @@ namespace UAPorter.Editor
                 options = BuildOptions.None
             };
 
+#if UNITY_2018_1_OR_NEWER
             BuildReport report = BuildPipeline.BuildPlayer(buildOptions);
             BuildSummary summary = report.summary;
 
@@ -119,6 +136,19 @@ namespace UAPorter.Editor
                 UnityEngine.Debug.LogError(string.Format("[UAPorter] Linux Build Failed with {0} errors!", summary.totalErrors));
                 EditorApplication.Exit(1);
             }
+#else
+            string error = BuildPipeline.BuildPlayer(buildOptions);
+            if (string.IsNullOrEmpty(error))
+            {
+                UnityEngine.Debug.Log("[UAPorter] Linux Build Succeeded");
+                EditorApplication.Exit(0);
+            }
+            else
+            {
+                UnityEngine.Debug.LogError(string.Format("[UAPorter] Linux Build Failed: {0}", error));
+                EditorApplication.Exit(1);
+            }
+#endif
         }
     }
 }

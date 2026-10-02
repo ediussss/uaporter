@@ -409,6 +409,14 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
     input_patches = patch_input_systems(project_path)
     patches.extend(input_patches)
 
+    # 21. Sanitize assembly definitions (.asmdef)
+    asmdef_patches = sanitize_assembly_definitions(project_path)
+    patches.extend(asmdef_patches)
+
+    # 22. Sanitize Win32 P/Invoke declarations
+    pinvoke_patches = sanitize_win32_pinvoke_calls(project_path)
+    patches.extend(pinvoke_patches)
+
     # Package resolution can populate or replace Library/PackageCache during
     # preparation. Run the SRP override again after every project patch so
     # the final manifest points at the sanitized local package copies.
@@ -1773,6 +1781,26 @@ def sanitize_render_pipeline_settings(project_path: Path) -> list[str]:
             graphics_settings.write_text(content, encoding="utf-8")
             patches.append("Normalized custom render pipeline reference to type: 3 in GraphicsSettings.asset")
 
+    # Ensure essential standard fallback shaders are included in m_AlwaysIncludedShaders
+    if "m_AlwaysIncludedShaders:" in content:
+        standard_shaders = [
+            "  - {fileID: 46, guid: 0000000000000000f000000000000000, type: 0}",
+            "  - {fileID: 10753, guid: 0000000000000000f000000000000000, type: 0}",
+            "  - {fileID: 10754, guid: 0000000000000000f000000000000000, type: 0}",
+        ]
+        if "m_AlwaysIncludedShaders: []" in content:
+            new_section = "m_AlwaysIncludedShaders:\n" + "\n".join(standard_shaders)
+            content = content.replace("m_AlwaysIncludedShaders: []", new_section)
+            graphics_settings.write_text(content, encoding="utf-8")
+            patches.append("Injected essential fallback shaders into m_AlwaysIncludedShaders")
+        elif "fileID: 46" not in content and "fileID: 10753" not in content:
+            content = content.replace(
+                "m_AlwaysIncludedShaders:",
+                "m_AlwaysIncludedShaders:\n" + "\n".join(standard_shaders)
+            )
+            graphics_settings.write_text(content, encoding="utf-8")
+            patches.append("Added Standard and UI fallback shaders to m_AlwaysIncludedShaders")
+
     return patches
 
 
@@ -1897,6 +1925,102 @@ def patch_input_systems(project_path: Path) -> list[str]:
                     ps_text = ps_text.replace("activeInputHandler: 0", "activeInputHandler: 2")
                     player_settings_file.write_text(ps_text, encoding="utf-8")
                     patches.append("Enabled dual input support (activeInputHandler: 2 - Both) for Input System package")
+        except Exception:
+            pass
+
+    return patches
+
+
+def sanitize_assembly_definitions(project_path: Path) -> list[str]:
+    """Ensure all .asmdef files in Assets/ permit LinuxStandalone64 and Android targets.
+
+    Decompiled games often have .asmdef assemblies restricted to Windows (e.g.,
+    "includePlatforms": ["WindowsStandalone32", "WindowsStandalone64"] or
+    "excludePlatforms": ["LinuxStandalone64", "Android"]). This causes Unity
+    batchmode to exclude the assemblies during Linux/Android compilation,
+    producing missing type CS0246 errors or broken scene scripts.
+    """
+    patches: list[str] = []
+    assets_dir = project_path / "Assets"
+    if not assets_dir.is_dir():
+        return patches
+
+    for asmdef_file in assets_dir.rglob("*.asmdef"):
+        try:
+            with open(asmdef_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+
+            modified = False
+
+            # Check includePlatforms
+            if "includePlatforms" in data and isinstance(data["includePlatforms"], list):
+                platforms = data["includePlatforms"]
+                if platforms:
+                    for target in ("LinuxStandalone64", "Android"):
+                        if target not in platforms:
+                            platforms.append(target)
+                            modified = True
+
+            # Check excludePlatforms
+            if "excludePlatforms" in data and isinstance(data["excludePlatforms"], list):
+                ex_platforms = data["excludePlatforms"]
+                for blocked in ("LinuxStandalone64", "LinuxStandalone", "LinuxStandaloneUniversal", "Android"):
+                    if blocked in ex_platforms:
+                        ex_platforms.remove(blocked)
+                        modified = True
+
+            if modified:
+                with open(asmdef_file, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=2)
+                patches.append(f"Sanitized platform targets in {asmdef_file.name}")
+        except Exception:
+            pass
+
+    return patches
+
+
+def sanitize_win32_pinvoke_calls(project_path: Path) -> list[str]:
+    """Guard Windows-specific native P/Invoke calls (user32, kernel32, shell32) with platform checks.
+
+    Calling Win32 APIs during scene 0 Awake/Start on Linux or Android throws DllNotFoundException,
+    aborting GameObject lifecycle execution and resulting in a freeze on an empty black screen.
+    """
+    import re
+    patches: list[str] = []
+    assets_dir = project_path / "Assets"
+    if not assets_dir.is_dir():
+        return patches
+
+    win32_regex = re.compile(
+        r'\[\s*DllImport\s*\(\s*"(user32(\.dll)?|kernel32(\.dll)?|shell32(\.dll)?|gdi32(\.dll)?|ntdll(\.dll)?)"',
+        re.IGNORECASE
+    )
+
+    platform_guard = (
+        "\n\t\tif (UnityEngine.Application.platform != UnityEngine.RuntimePlatform.WindowsPlayer "
+        "&& UnityEngine.Application.platform != UnityEngine.RuntimePlatform.WindowsEditor) { return; }\n"
+    )
+
+    for cs_file in assets_dir.rglob("*.cs"):
+        if "Editor" in cs_file.parts:
+            continue
+        try:
+            content = cs_file.read_text(encoding="utf-8")
+            if not win32_regex.search(content):
+                continue
+            if "RuntimePlatform.WindowsPlayer" in content:
+                continue
+
+            orig = content
+            content = re.sub(
+                r'(void\s+(?:Awake|Start)\s*\(\s*\)\s*\{)',
+                r'\g<1>' + platform_guard,
+                content
+            )
+
+            if content != orig:
+                cs_file.write_text(content, encoding="utf-8")
+                patches.append(f"Guarded Win32 P/Invoke execution in {cs_file.name}")
         except Exception:
             pass
 
@@ -2703,12 +2827,87 @@ def unify_unity_defines_and_api_level(project_path: Path) -> list[str]:
                 content = '\n'.join(lines)
                 patches.append(f"Added essential script defines to ProjectSettings.asset")
 
+        # Synchronize critical symbols (TMP_PRESENT, UNITY_POST_PROCESSING_STACK_V2) in m_ScriptingDefineSymbols
+        manifest_path = project_path / "Packages" / "manifest.json"
+        manifest_text = manifest_path.read_text(encoding="utf-8", errors="ignore") if manifest_path.is_file() else ""
+        target_defines = []
+        if "com.unity.textmeshpro" in manifest_text or (project_path / "Assets" / "TextMesh Pro").is_dir() or any("textmeshpro" in p.name.lower() for p in (project_path / "Assets").glob("*")):
+            target_defines.append("TMP_PRESENT")
+        if "com.unity.postprocessing" in manifest_text:
+            target_defines.append("UNITY_POST_PROCESSING_STACK_V2")
+
+        if target_defines:
+            for grp in ("1", "7"):
+                pattern = rf"(\n\s*{grp}:\s*)([^\n]*)"
+                m_grp = re.search(pattern, content)
+                if m_grp:
+                    existing = m_grp.group(2).strip().strip('"').strip("'")
+                    existing_list = [x.strip() for x in existing.split(";") if x.strip()]
+                    modified_grp = False
+                    for td in target_defines:
+                        if td not in existing_list:
+                            existing_list.append(td)
+                            modified_grp = True
+                    if modified_grp:
+                        new_line = rf"\g<1>{';'.join(existing_list)}"
+                        content = re.sub(pattern, new_line, content)
+                        patches.append(f"Injected scripting define symbols ({';'.join(target_defines)}) for target group {grp}")
+
         if content != original_content:
             settings_file.write_text(content, encoding="utf-8")
             patches.append(f"Unified API compatibility level and script defines in {settings_file.relative_to(project_path)}")
 
-    # 2. Standardize EditorUserSettings for consistent editor behavior
-    # This is less critical for builds but good for editor consistency
+    # 2. Inject Editor ScriptingDefinesInjector to ensure defines at batchmode startup
+    editor_scripts_dir = project_path / "Assets" / "Scripts" / "Editor"
+    if editor_scripts_dir.is_dir() or (project_path / "Assets").is_dir():
+        editor_scripts_dir.mkdir(parents=True, exist_ok=True)
+        defines_injector_file = editor_scripts_dir / "UAPorterScriptingDefinesInjector.cs"
+        defines_injector_code = '''using System;
+using UnityEditor;
+using UnityEngine;
+
+namespace UAPorter.Editor
+{
+    [InitializeOnLoad]
+    public static class UAPorterScriptingDefinesInjector
+    {
+        static UAPorterScriptingDefinesInjector()
+        {
+            EnsureDefinesForGroup(BuildTargetGroup.Standalone);
+            EnsureDefinesForGroup(BuildTargetGroup.Android);
+        }
+
+        private static void EnsureDefinesForGroup(BuildTargetGroup group)
+        {
+            try
+            {
+                string current = PlayerSettings.GetScriptingDefineSymbolsForGroup(group);
+                string[] needed = new string[] { "TMP_PRESENT", "UNITY_POST_PROCESSING_STACK_V2" };
+                bool modified = false;
+                for (int i = 0; i < needed.Length; i++)
+                {
+                    string def = needed[i];
+                    if (!current.Contains(def))
+                    {
+                        current = string.IsNullOrEmpty(current) ? def : current + ";" + def;
+                        modified = true;
+                    }
+                }
+                if (modified)
+                {
+                    PlayerSettings.SetScriptingDefineSymbolsForGroup(group, current);
+                }
+            }
+            catch (Exception) {}
+        }
+    }
+}
+'''
+        try:
+            defines_injector_file.write_text(defines_injector_code, encoding="utf-8")
+            patches.append("Injected UAPorterScriptingDefinesInjector.cs")
+        except Exception:
+            pass
 
     return patches
 
@@ -2984,6 +3183,7 @@ namespace UAPorter.Runtime
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         private static void InstallRenderingSafety()
         {
+            InstallExceptionFilter();
             SceneManager.sceneLoaded += OnSceneLoaded;
             ApplyUniversalSafetyPatches();
         }
@@ -3001,6 +3201,7 @@ namespace UAPorter.Runtime
             EnsureAudioListener();
             EnsureTimeScale();
             HealTextMeshProMaterials();
+            HealRendererShaders();
             EnforceRewiredUnityInput();
             DisableUnsupportedPostProcessing();
         }
@@ -3130,6 +3331,65 @@ namespace UAPorter.Runtime
                     catch (Exception) {}
                 }
             }
+        }
+
+        private static bool _exceptionFilterInstalled = false;
+        private static void InstallExceptionFilter()
+        {
+            if (_exceptionFilterInstalled) return;
+            _exceptionFilterInstalled = true;
+            try
+            {
+                AppDomain.CurrentDomain.UnhandledException += OnUnhandledException;
+            }
+            catch (Exception) {}
+        }
+
+        private static void OnUnhandledException(object sender, UnhandledExceptionEventArgs args)
+        {
+            Exception ex = args.ExceptionObject as Exception;
+            if (ex != null)
+            {
+                UnityEngine.Debug.LogWarning(string.Format("[UAPorter] Intercepted unhandled exception: {0}", ex.Message));
+            }
+        }
+
+        private static void HealRendererShaders()
+        {
+            try
+            {
+                Renderer[] renderers = UnityEngine.Object.FindObjectsOfType<Renderer>();
+                if (renderers == null || renderers.Length == 0) return;
+
+                Shader standard = Shader.Find("Standard");
+                Shader unlit = Shader.Find("Unlit/Texture");
+                Shader fallback = standard != null ? standard : unlit;
+                if (fallback == null) return;
+
+                for (int rIdx = 0; rIdx < renderers.Length; rIdx++)
+                {
+                    Renderer r = renderers[rIdx];
+                    if (r == null) continue;
+                    Material[] mats = r.sharedMaterials;
+                    if (mats == null) continue;
+
+                    bool modified = false;
+                    for (int mIdx = 0; mIdx < mats.Length; mIdx++)
+                    {
+                        Material m = mats[mIdx];
+                        if (m != null && (m.shader == null || m.shader.name == "Hidden/InternalErrorShader"))
+                        {
+                            m.shader = fallback;
+                            modified = true;
+                        }
+                    }
+                    if (modified)
+                    {
+                        r.sharedMaterials = mats;
+                    }
+                }
+            }
+            catch (Exception) {}
         }
 
         private static void EnforceRewiredUnityInput()
@@ -3452,11 +3712,14 @@ using System.IO;
 using System.Linq;
 using UnityEditor;
 using UnityEditor.Build;
+#if UNITY_2018_1_OR_NEWER
 using UnityEditor.Build.Reporting;
+#endif
 using UnityEngine;
 
 namespace UAPorter.Editor
 {
+#if UNITY_2018_1_OR_NEWER
     /// <summary>
     /// Validates build configuration and prevents common build failures.
     /// </summary>
@@ -3591,6 +3854,7 @@ namespace UAPorter.Editor
             }
         }
     }
+#endif
 }
 '''
 

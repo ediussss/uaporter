@@ -5,8 +5,8 @@ from pathlib import Path
 import re
 from ..core.models import UnityVersion
 
-# Regex pattern for Unity version string, e.g. "2019.3.15f1", "2020.3.30f1"
-UNITY_VER_REGEX = re.compile(rb"(\d{4}\.\d+\.\d+[a-zA-Z]\d+)")
+# Regex pattern for Unity version string, e.g. "5.6.7f1", "2019.3.15f1", "2020.3.30f1"
+UNITY_VER_REGEX = re.compile(rb"(\d{1,4}\.\d+\.\d+[a-zA-Z]\d+)")
 
 
 def detect_unity_version(game_dir: Path, data_dir: Path | None = None) -> UnityVersion | None:

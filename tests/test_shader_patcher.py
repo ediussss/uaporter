@@ -1183,3 +1183,135 @@ def test_runtime_shim_camera_eventsystem_and_audio(tmp_path: Path):
     assert "EnsureTimeScale();" in content
     assert "CameraClearFlags.Nothing" in content
 
+
+def test_sanitize_assembly_definitions(tmp_path: Path):
+    """Verify that .asmdef platform exclusions are sanitized for Linux and Android."""
+    import json
+    from uaporter.android.project_patcher import sanitize_assembly_definitions
+
+    proj = tmp_path / "AsmdefProj"
+    scripts_dir = proj / "Assets" / "Scripts"
+    scripts_dir.mkdir(parents=True)
+
+    asmdef_file = scripts_dir / "GameLogic.asmdef"
+    asmdef_file.write_text(
+        json.dumps({
+            "name": "GameLogic",
+            "includePlatforms": ["WindowsStandalone32", "WindowsStandalone64"],
+            "excludePlatforms": ["LinuxStandalone64", "Android"],
+        }),
+        encoding="utf-8",
+    )
+
+    patches = sanitize_assembly_definitions(proj)
+    assert any("GameLogic.asmdef" in p for p in patches)
+
+    data = json.loads(asmdef_file.read_text(encoding="utf-8"))
+    assert "LinuxStandalone64" in data["includePlatforms"]
+    assert "Android" in data["includePlatforms"]
+    assert "LinuxStandalone64" not in data["excludePlatforms"]
+    assert "Android" not in data["excludePlatforms"]
+
+
+def test_sanitize_win32_pinvoke_calls(tmp_path: Path):
+    """Verify that Win32 P/Invoke Awake/Start calls are guarded with platform checks."""
+    from uaporter.android.project_patcher import sanitize_win32_pinvoke_calls
+
+    proj = tmp_path / "PinvokeProj"
+    scripts_dir = proj / "Assets" / "Scripts"
+    scripts_dir.mkdir(parents=True)
+
+    script_file = scripts_dir / "WindowResizer.cs"
+    script_file.write_text(
+        'using System;\n'
+        'using System.Runtime.InteropServices;\n'
+        'using UnityEngine;\n'
+        'public class WindowResizer : MonoBehaviour {\n'
+        '    [DllImport("user32.dll")]\n'
+        '    private static extern IntPtr SetWindowLong(IntPtr hWnd, int nIndex, uint dwNewLong);\n'
+        '    void Awake() {\n'
+        '        SetWindowLong(IntPtr.Zero, -16, 0x00080000);\n'
+        '    }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+
+    patches = sanitize_win32_pinvoke_calls(proj)
+    assert any("WindowResizer.cs" in p for p in patches)
+
+    content = script_file.read_text(encoding="utf-8")
+    assert "RuntimePlatform.WindowsPlayer" in content
+
+
+def test_sanitize_render_pipeline_settings_injects_fallback_shaders(tmp_path: Path):
+    """Verify that m_AlwaysIncludedShaders in GraphicsSettings.asset gets fallback shaders."""
+    from uaporter.android.project_patcher import sanitize_render_pipeline_settings
+
+    proj = tmp_path / "GraphicsProj"
+    settings_dir = proj / "ProjectSettings"
+    settings_dir.mkdir(parents=True)
+    gs_file = settings_dir / "GraphicsSettings.asset"
+    gs_file.write_text(
+        "GraphicsSettings:\n"
+        "  m_CustomRenderPipeline: {fileID: 0}\n"
+        "  m_AlwaysIncludedShaders: []\n",
+        encoding="utf-8",
+    )
+
+    patches = sanitize_render_pipeline_settings(proj)
+    assert any("m_AlwaysIncludedShaders" in p for p in patches)
+
+    content = gs_file.read_text(encoding="utf-8")
+    assert "fileID: 46" in content
+    assert "fileID: 10753" in content
+
+
+def test_unify_unity_defines_injects_scripting_defines_and_editor_script(tmp_path: Path):
+    """Verify that unify_unity_defines_and_api_level injects symbols and creates UAPorterScriptingDefinesInjector.cs."""
+    from uaporter.android.project_patcher import unify_unity_defines_and_api_level
+
+    proj = tmp_path / "DefinesProj"
+    (proj / "Assets").mkdir(parents=True)
+    pkgs_dir = proj / "Packages"
+    pkgs_dir.mkdir(parents=True)
+    (pkgs_dir / "manifest.json").write_text(
+        '{"dependencies": {"com.unity.textmeshpro": "1.4.1", "com.unity.postprocessing": "2.1.7"}}',
+        encoding="utf-8",
+    )
+    settings_dir = proj / "ProjectSettings"
+    settings_dir.mkdir(parents=True)
+    ps_file = settings_dir / "ProjectSettings.asset"
+    ps_file.write_text(
+        "PlayerSettings:\n"
+        "  m_ApiCompatibilityLevel: 1\n"
+        "  m_AllowUnsafeCode: 0\n"
+        "  m_ScriptingDefineSymbols:\n"
+        "    1: \n"
+        "    7: \n",
+        encoding="utf-8",
+    )
+
+    patches = unify_unity_defines_and_api_level(proj)
+    assert any("TMP_PRESENT" in p for p in patches)
+
+    injector_script = proj / "Assets" / "Scripts" / "Editor" / "UAPorterScriptingDefinesInjector.cs"
+    assert injector_script.is_file()
+    assert "TMP_PRESENT" in injector_script.read_text(encoding="utf-8")
+
+
+def test_runtime_shim_exception_filter_and_shader_healing(tmp_path: Path):
+    """Verify that UAPorterRuntimeCompatibility.cs includes exception filter and renderer shader healing."""
+    from uaporter.android.project_patcher import inject_runtime_compatibility_shims
+
+    proj = tmp_path / "ShimProj2"
+    (proj / "Assets").mkdir(parents=True)
+
+    inject_runtime_compatibility_shims(proj)
+    shim_path = proj / "Assets" / "Scripts" / "Runtime" / "UAPorterRuntimeCompatibility.cs"
+    assert shim_path.is_file()
+    content = shim_path.read_text(encoding="utf-8")
+
+    assert "InstallExceptionFilter();" in content
+    assert "HealRendererShaders();" in content
+    assert "Hidden/InternalErrorShader" in content
+
