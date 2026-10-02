@@ -1882,6 +1882,24 @@ def patch_input_systems(project_path: Path) -> list[str]:
         except Exception:
             pass
 
+    # 6. Harmonize activeInputHandler in PlayerSettings.asset
+    player_settings_file = project_path / "ProjectSettings" / "PlayerSettings.asset"
+    if player_settings_file.is_file():
+        try:
+            ps_text = player_settings_file.read_text(encoding="utf-8")
+            if "activeInputHandler: 1" in ps_text:
+                ps_text = ps_text.replace("activeInputHandler: 1", "activeInputHandler: 2")
+                player_settings_file.write_text(ps_text, encoding="utf-8")
+                patches.append("Enabled dual input support (activeInputHandler: 2 - Both) in PlayerSettings.asset")
+            elif "activeInputHandler: 0" in ps_text:
+                manifest = project_path / "Packages" / "manifest.json"
+                if manifest.is_file() and "com.unity.inputsystem" in manifest.read_text(encoding="utf-8"):
+                    ps_text = ps_text.replace("activeInputHandler: 0", "activeInputHandler: 2")
+                    player_settings_file.write_text(ps_text, encoding="utf-8")
+                    patches.append("Enabled dual input support (activeInputHandler: 2 - Both) for Input System package")
+        except Exception:
+            pass
+
     return patches
 
 
@@ -2979,6 +2997,9 @@ namespace UAPorter.Runtime
         {
             EnsureValidResolution();
             EnsureActiveCamera();
+            EnsureEventSystem();
+            EnsureAudioListener();
+            EnsureTimeScale();
             HealTextMeshProMaterials();
             EnforceRewiredUnityInput();
             DisableUnsupportedPostProcessing();
@@ -2994,7 +3015,8 @@ namespace UAPorter.Runtime
 
         private static void EnsureActiveCamera()
         {
-            if (Camera.main == null && Camera.allCamerasCount == 0)
+            Camera[] cameras = Camera.allCameras;
+            if (cameras == null || cameras.Length == 0)
             {
                 foreach (Camera cam in Resources.FindObjectsOfTypeAll<Camera>())
                 {
@@ -3002,9 +3024,72 @@ namespace UAPorter.Runtime
                     {
                         cam.gameObject.SetActive(true);
                         cam.enabled = true;
+                        if (cam.cullingMask == 0) cam.cullingMask = -1;
+                        if (cam.clearFlags == CameraClearFlags.Nothing) cam.clearFlags = CameraClearFlags.Color;
                         return;
                     }
                 }
+            }
+            else if (cameras.Length == 1)
+            {
+                Camera cam = cameras[0];
+                if (cam.cullingMask == 0) cam.cullingMask = -1;
+                if (cam.clearFlags == CameraClearFlags.Nothing) cam.clearFlags = CameraClearFlags.Color;
+            }
+        }
+
+        private static void EnsureEventSystem()
+        {
+            try
+            {
+                Type esType = Type.GetType("UnityEngine.EventSystems.EventSystem, UnityEngine.UI");
+                if (esType == null) return;
+                object es = UnityEngine.Object.FindObjectOfType(esType);
+                if (es == null)
+                {
+                    Type canvasType = Type.GetType("UnityEngine.Canvas, UnityEngine.UIModule");
+                    if (canvasType == null) canvasType = Type.GetType("UnityEngine.Canvas, UnityEngine");
+                    if (canvasType != null && UnityEngine.Object.FindObjectsOfType(canvasType).Length > 0)
+                    {
+                        GameObject esGo = new GameObject("UAPorter_EventSystem");
+                        esGo.AddComponent(esType);
+                        Type simType = Type.GetType("UnityEngine.EventSystems.StandaloneInputModule, UnityEngine.UI");
+                        if (simType != null) esGo.AddComponent(simType);
+                    }
+                }
+            }
+            catch (Exception) {}
+        }
+
+        private static void EnsureAudioListener()
+        {
+            try
+            {
+                AudioListener[] listeners = UnityEngine.Object.FindObjectsOfType<AudioListener>();
+                if (listeners == null || listeners.Length == 0)
+                {
+                    Camera cam = Camera.main;
+                    if (cam != null && cam.gameObject.GetComponent<AudioListener>() == null)
+                    {
+                        cam.gameObject.AddComponent<AudioListener>();
+                    }
+                }
+                else if (listeners.Length > 1)
+                {
+                    for (int i = 1; i < listeners.Length; i++)
+                    {
+                        if (listeners[i] != null) listeners[i].enabled = false;
+                    }
+                }
+            }
+            catch (Exception) {}
+        }
+
+        private static void EnsureTimeScale()
+        {
+            if (Time.timeScale <= 0.0001f && SceneManager.GetActiveScene().buildIndex > 0)
+            {
+                Time.timeScale = 1.0f;
             }
         }
 
@@ -3533,5 +3618,24 @@ namespace UAPorter.Editor
                 pass  # Skip files we can't read
     except Exception as e:
         patches.append(f"Failed to process Gradle templates: {e}")
+
+    # 4. Generate csc.rsp and mcs.rsp to permit unsafe code and suppress harmless decompiler warnings
+    rsp_content = "-unsafe\n-nowarn:0169,0649,0414\n"
+    for rsp_name in ("csc.rsp", "mcs.rsp", "smcs.rsp"):
+        rsp_file = assets_dir / rsp_name
+        if not rsp_file.exists() or "-unsafe" not in rsp_file.read_text(encoding="utf-8", errors="ignore"):
+            rsp_file.write_text(rsp_content, encoding="utf-8")
+            patches.append(f"Configured compiler response file: {rsp_name}")
+
+    player_settings_file = project_path / "ProjectSettings" / "PlayerSettings.asset"
+    if player_settings_file.is_file():
+        try:
+            ps_text = player_settings_file.read_text(encoding="utf-8")
+            if "allowUnsafeCode: 0" in ps_text:
+                ps_text = ps_text.replace("allowUnsafeCode: 0", "allowUnsafeCode: 1")
+                player_settings_file.write_text(ps_text, encoding="utf-8")
+                patches.append("Enabled allowUnsafeCode in PlayerSettings.asset")
+        except Exception:
+            pass
 
     return patches

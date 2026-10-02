@@ -1123,3 +1123,63 @@ void CSMain(uint3 id : SV_DispatchThreadID) {}
     content = compute_file.read_text(encoding="utf-8")
     assert "#pragma kernel CSMain1" in content
     assert "void CSMain1(uint3 id : SV_DispatchThreadID)" in content
+
+
+def test_patch_input_systems_harmonizes_active_input_handler(tmp_path: Path):
+    """Verify that activeInputHandler is harmonized to 2 (Both) in PlayerSettings.asset."""
+    from uaporter.android.project_patcher import patch_input_systems
+
+    proj = tmp_path / "InputHarmonizeProj"
+    (proj / "Assets").mkdir(parents=True)
+    settings_dir = proj / "ProjectSettings"
+    settings_dir.mkdir(parents=True)
+    ps_file = settings_dir / "PlayerSettings.asset"
+    ps_file.write_text("PlayerSettings:\n  activeInputHandler: 1\n", encoding="utf-8")
+
+    patches = patch_input_systems(proj)
+    assert any("activeInputHandler: 2" in p for p in patches)
+    assert "activeInputHandler: 2" in ps_file.read_text(encoding="utf-8")
+
+
+def test_enhance_build_reliability_generates_compiler_rsp_and_unsafe(tmp_path: Path):
+    """Verify that enhance_build_reliability generates compiler response files and enables allowUnsafeCode."""
+    from uaporter.android.project_patcher import enhance_build_reliability
+
+    proj = tmp_path / "ReliabilityProj"
+    assets_dir = proj / "Assets"
+    assets_dir.mkdir(parents=True)
+    settings_dir = proj / "ProjectSettings"
+    settings_dir.mkdir(parents=True)
+    ps_file = settings_dir / "PlayerSettings.asset"
+    ps_file.write_text("PlayerSettings:\n  allowUnsafeCode: 0\n", encoding="utf-8")
+
+    patches = enhance_build_reliability(proj)
+    assert any("csc.rsp" in p for p in patches)
+
+    # Verify rsp files
+    for rsp_name in ("csc.rsp", "mcs.rsp", "smcs.rsp"):
+        rsp_path = assets_dir / rsp_name
+        assert rsp_path.is_file()
+        assert "-unsafe" in rsp_path.read_text(encoding="utf-8")
+
+    # Verify PlayerSettings.asset
+    assert "allowUnsafeCode: 1" in ps_file.read_text(encoding="utf-8")
+
+
+def test_runtime_shim_camera_eventsystem_and_audio(tmp_path: Path):
+    """Verify that UAPorterRuntimeCompatibility.cs includes camera, event system, and audio listener safety."""
+    from uaporter.android.project_patcher import inject_runtime_compatibility_shims
+
+    proj = tmp_path / "ShimProj"
+    (proj / "Assets").mkdir(parents=True)
+
+    inject_runtime_compatibility_shims(proj)
+    shim_path = proj / "Assets" / "Scripts" / "Runtime" / "UAPorterRuntimeCompatibility.cs"
+    assert shim_path.is_file()
+    content = shim_path.read_text(encoding="utf-8")
+
+    assert "EnsureEventSystem();" in content
+    assert "EnsureAudioListener();" in content
+    assert "EnsureTimeScale();" in content
+    assert "CameraClearFlags.Nothing" in content
+

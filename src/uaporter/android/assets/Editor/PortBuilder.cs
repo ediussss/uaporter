@@ -36,7 +36,9 @@ namespace UAPorter.Editor
             EditorUserBuildSettings.androidBuildSubtarget = MobileTextureSubtarget.Generic;
             EditorUserBuildSettings.androidBuildSystem = AndroidBuildSystem.Gradle;
 
+#if UNITY_2018_1_OR_NEWER
             PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
+#endif
             PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel24; // Android 7.0+
             
             // Gather all active scenes
