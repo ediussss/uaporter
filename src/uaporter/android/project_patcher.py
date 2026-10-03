@@ -9,6 +9,25 @@ import json
 from ..core.models import UnityVersion
 
 
+def _classify_package_dll(dll_name: str) -> str | None:
+    """Return the Unity package kind supplying this assembly, or None for third-party DLLs.
+
+    Matches Unity-owned assembly names only. Substring checks such as
+    ``"postprocessing" in name`` misclassify third-party libraries like
+    ``Kino.Postprocessing.dll`` and delete code the game depends on.
+    """
+    lower = dll_name.lower()
+    if lower.startswith("unity.textmeshpro") or lower.startswith("textmeshpro-"):
+        return "tmp"
+    if lower.startswith("unity.postprocessing"):
+        return "pp"
+    if lower in ("unityengine.ui.dll", "unity.ugui.dll"):
+        return "ugui"
+    if lower.startswith(("unity.renderpipelines.", "unity.shadergraph", "unity.rendering.pixelperfect", "unity.2d.pixelperfect")):
+        return "srp"
+    return None
+
+
 def get_essential_packages_for_unity(unity_version: UnityVersion | None, is_urp: bool = False) -> dict[str, str]:
     """Return essential UPM package versions matching the Unity engine release."""
     if not unity_version or unity_version.major < 2018:
@@ -67,6 +86,10 @@ def get_essential_packages_for_unity(unity_version: UnityVersion | None, is_urp:
             pkgs["com.unity.render-pipelines.universal"] = graphics_train
             pkgs["com.unity.render-pipelines.core"] = graphics_train
         return pkgs
+    if unity_version.major >= 6000:
+        # Unity 6 ships TextMeshPro inside com.unity.ugui 2.0.0; the standalone
+        # com.unity.textmeshpro package is deprecated there.
+        return {"com.unity.ugui": "2.0.0"}
     pkgs = {
         "com.unity.ugui": "1.0.0",
         "com.unity.textmeshpro": "3.0.6",
@@ -176,6 +199,14 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
             del deps["com.unity.ugui"]
             updated_manifest = True
             patches.append("Removed incompatible com.unity.ugui dependency for Unity 2018")
+    if unity_version and unity_version.major >= 6000 and "com.unity.textmeshpro" in deps:
+        del deps["com.unity.textmeshpro"]
+        updated_manifest = True
+        patches.append("Removed deprecated com.unity.textmeshpro (bundled in com.unity.ugui 2.0.0 on Unity 6)")
+    if unity_version and unity_version.major >= 6000 and deps.get("com.unity.ugui") not in (None, "2.0.0"):
+        deps["com.unity.ugui"] = "2.0.0"
+        updated_manifest = True
+        patches.append("Pinned package dependency: com.unity.ugui@2.0.0")
 
     if not is_urp:
         for rp_pkg in ("com.unity.render-pipelines.universal", "com.unity.render-pipelines.lightweight"):
@@ -230,10 +261,11 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
 
     for item in list(assets_dir.rglob("*.dll")):
         lower = item.name.lower()
-        is_tmp = "textmeshpro" in lower or "tmpro" in lower
-        is_pp = "postprocessing" in lower
-        is_ugui = lower in ("unityengine.ui.dll", "unity.ugui.dll")
-        is_urp_dll = is_urp and ("renderpipeline" in lower or "shadergraph" in lower)
+        pkg_kind = _classify_package_dll(lower)
+        is_tmp = pkg_kind == "tmp"
+        is_pp = pkg_kind == "pp"
+        is_ugui = pkg_kind == "ugui"
+        is_urp_dll = is_urp and pkg_kind == "srp"
 
         if is_tmp or is_pp or is_ugui or is_urp_dll:
             meta = item.with_suffix(".dll.meta")
@@ -315,7 +347,7 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
                 continue
             if lower.startswith("unityeditor."):
                 continue
-            if "textmeshpro" in lower or "tmpro" in lower or "postprocessing" in lower or "renderpipeline" in lower or "shadergraph" in lower or "pixelperfect" in lower or lower in ("unityengine.ui.dll", "unity.ugui.dll"):
+            if _classify_package_dll(lower) is not None:
                 continue
 
             # If the assembly already exists elsewhere in Assets/ (e.g. Assets/Plugins/), don't create a duplicate
@@ -364,6 +396,9 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
         project_path, unity_version
     )
     patches.extend(package_api_patches)
+
+    # 10.4. Remove decompiled compiler/Unity-generated types the editor regenerates
+    patches.extend(strip_generated_decompiled_artifacts(project_path))
 
     # 10.5. Fix common C# syntax errors
     syntax_patches = fix_common_cs_syntax_errors(project_path)
@@ -1926,6 +1961,84 @@ def patch_input_systems(project_path: Path) -> list[str]:
                     player_settings_file.write_text(ps_text, encoding="utf-8")
                     patches.append("Enabled dual input support (activeInputHandler: 2 - Both) for Input System package")
         except Exception:
+            pass
+
+    return patches
+
+
+_GENERATED_TYPE_PATTERNS = (
+    # Unity source generators (2021.2+): regenerated for every compiled assembly
+    r"UnitySourceGeneratedAssemblyMonoScriptTypes_v\d+",
+    r"__JobReflectionRegistrationOutput__\d+",
+    r"__UnmanagedPostProcessorOutput__\d+",
+    r"\$BurstDirectCallInitializer",
+    r"<?PrivateImplementationDetails>?",
+)
+_COMPILER_RESERVED_ATTRIBUTES = (
+    "IsReadOnlyAttribute", "IsUnmanagedAttribute", "IsByRefLikeAttribute",
+    "NullableAttribute", "NullableContextAttribute", "NullablePublicOnlyAttribute",
+    "RefSafetyRulesAttribute", "ScopedRefAttribute", "EmbeddedAttribute",
+    "RequiresLocationAttribute", "ParamCollectionAttribute",
+)
+
+
+def strip_generated_decompiled_artifacts(project_path: Path) -> list[str]:
+    """Delete decompiled source files for types the C# compiler or Unity regenerates.
+
+    Decompilers turn compiler output back into source. Unity 2021.2+ then emits
+    the same types again (e.g. ``UnitySourceGeneratedAssemblyMonoScriptTypes_v1``),
+    producing CS0101/CS0111/CS0579 duplicates, and compiler-reserved attributes
+    trigger CS8335. Files are removed only when they define nothing but such types.
+    """
+    import re
+    patches: list[str] = []
+    assets_dir = project_path / "Assets"
+    if not assets_dir.is_dir():
+        return patches
+
+    generated_re = re.compile(
+        r"\b(?:class|struct)\s+(?:" + "|".join(_GENERATED_TYPE_PATTERNS) + r")\b"
+    )
+    reserved_re = re.compile(
+        r"\bclass\s+(?:" + "|".join(_COMPILER_RESERVED_ATTRIBUTES) + r")\b"
+    )
+    decl_re = re.compile(
+        r"^([ \t]*)(?:(?:public|internal|private|protected|static|sealed|abstract|unsafe|partial|readonly|ref|file)\s+)*"
+        r"(?:(?:class|struct|enum|interface|record)\s+([\w$<>]+)|delegate\s+[\w<>\[\],.?]+\s+([\w$<>]+))",
+        re.MULTILINE,
+    )
+    name_ok_re = re.compile(
+        r"^(?:" + "|".join(_GENERATED_TYPE_PATTERNS + _COMPILER_RESERVED_ATTRIBUTES) + r")$"
+    )
+
+    for cs_file in assets_dir.rglob("*.cs"):
+        if "UAPorter" in cs_file.name:
+            continue
+        try:
+            text = cs_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        is_generated = bool(generated_re.search(text))
+        is_reserved = bool(reserved_re.search(text)) and (
+            "[CompilerGenerated]" in text or "Embedded]" in text
+        )
+        if not (is_generated or is_reserved):
+            continue
+        # Only delete files whose outermost types are all generated. Nested helpers
+        # (e.g. MonoScriptData) are more indented than their generated parent.
+        decls = [(len(m.group(1).expandtabs(4)), m.group(2) or m.group(3)) for m in decl_re.finditer(text)]
+        if not decls:
+            continue
+        min_indent = min(indent for indent, _ in decls)
+        outermost = [name for indent, name in decls if indent == min_indent]
+        if any(not name_ok_re.match(name) for name in outermost):
+            continue
+        try:
+            cs_file.unlink()
+            meta = cs_file.with_name(cs_file.name + ".meta")
+            meta.unlink(missing_ok=True)
+            patches.append(f"Removed decompiled compiler-generated type file: {cs_file.relative_to(project_path)}")
+        except OSError:
             pass
 
     return patches

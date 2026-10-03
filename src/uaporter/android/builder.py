@@ -162,11 +162,125 @@ def _clean_stale_locks(project_path: Path) -> None:
             pass
 
 
+MAX_BUILD_ATTEMPTS = 3
+
+_SKIP_MANAGED_PREFIXES = ("system.", "unityengine.", "unityeditor.", "mono.", "microsoft.")
+_SKIP_MANAGED_NAMES = {"mscorlib.dll", "netstandard.dll", "system.dll", "assembly-csharp.dll", "assembly-csharp-firstpass.dll"}
+
+
+def _find_assembly_defining(name: str, managed_dir: Path, present: set[str]) -> Path | None:
+    """Locate a game assembly whose metadata string heap contains ``name``.
+
+    Matches ``\\0Name\\0`` (namespace or type) or ``\\0Name.`` (namespace prefix).
+    Returns a unique hit, or among several hits the DLL whose file name contains
+    the symbol; otherwise None, to avoid copying unrelated assemblies.
+    """
+    from .project_patcher import _classify_package_dll
+
+    needle = name.encode("utf-8")
+    exact, prefix = b"\x00" + needle + b"\x00", b"\x00" + needle + b"."
+    ns_hits: list[Path] = []
+    for dll in sorted(managed_dir.glob("*.dll")):
+        lower = dll.name.lower()
+        if lower in present or lower in _SKIP_MANAGED_NAMES or lower.startswith(_SKIP_MANAGED_PREFIXES):
+            continue
+        if _classify_package_dll(lower) is not None:
+            continue
+        try:
+            data = dll.read_bytes()
+        except OSError:
+            continue
+        if prefix in data or exact in data:
+            ns_hits.append(dll)
+    if len(ns_hits) == 1:
+        return ns_hits[0]
+    # Several candidates: prefer the DLL whose file name contains the symbol.
+    for dll in ns_hits:
+        if name.lower() in dll.name.lower():
+            return dll
+    return None
+
+
+def _self_heal_compile_errors(log_file_path: Path, project_path: Path, original_data_dir: Path | None) -> list[str]:
+    """Apply generic remedies for compiler errors found in a failed Unity build log."""
+    import re
+    import shutil
+    from .project_patcher import strip_generated_decompiled_artifacts
+
+    if not log_file_path.is_file():
+        return []
+    log = log_file_path.read_text(encoding="utf-8", errors="ignore")
+    remedies: list[str] = []
+
+    # 1. Duplicates of source-generated types -> remove decompiled copies.
+    if "Unity.SourceGenerators" in log or "error CS8335" in log:
+        remedies.extend(strip_generated_decompiled_artifacts(project_path))
+
+    # 2. Missing namespaces/types -> restore the assembly that defines them.
+    managed_dir = original_data_dir / "Managed" if original_data_dir else None
+    if managed_dir and managed_dir.is_dir():
+        missing: list[str] = []
+        for m in re.finditer(r"error CS0246: The type or namespace name '([\w.]+)", log):
+            missing.append(m.group(1))
+        for m in re.finditer(r"error CS0234: The type or namespace name '(\w+)' does not exist in the namespace '([\w.]+)'", log):
+            missing.append(f"{m.group(2)}.{m.group(1)}")
+        assets_dir = project_path / "Assets"
+        present = {p.name.lower() for p in assets_dir.rglob("*.dll")}
+        dest_dir = assets_dir / "Plugins" / "Managed"
+        for name in dict.fromkeys(missing):
+            dll = _find_assembly_defining(name, managed_dir, present)
+            if dll is None:
+                continue
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(dll, dest_dir / dll.name)
+            present.add(dll.name.lower())
+            remedies.append(f"Restored assembly {dll.name} providing '{name}'")
+
+    return remedies
+
+
+def _run_build_with_self_healing(
+    cmd: list[str],
+    project_path: Path,
+    output_path: Path,
+    log_file_path: Path,
+    build_type: str,
+    task_title: str,
+    original_data_dir: Path | None,
+) -> None:
+    """Run Unity batchmode, retrying after generic compiler-error remedies."""
+    from ..toolchain.env import get_unity_env
+
+    for attempt in range(1, MAX_BUILD_ATTEMPTS + 1):
+        if log_file_path.exists():
+            log_file_path.unlink()
+        _clean_stale_locks(project_path)
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=get_unity_env())
+        returncode = _monitor_build_process(proc, log_file_path, task_title)
+        if _verify_build_success(returncode, output_path, log_file_path, build_type):
+            return
+
+        remedies = _self_heal_compile_errors(log_file_path, project_path, original_data_dir) if attempt < MAX_BUILD_ATTEMPTS else []
+        if not remedies:
+            err_msg = f"Unity headless {build_type} build failed with exit code {returncode}."
+            err_msg += _read_build_diagnostics(log_file_path)
+            if log_file_path.exists():
+                err_msg += f" See log: {log_file_path}"
+            raise UnityBuildError(err_msg)
+
+        failed_log = log_file_path.with_name(f"{log_file_path.stem}.attempt{attempt}.log")
+        log_file_path.replace(failed_log)
+        console.print(f"[yellow]Build attempt {attempt} failed; applied {len(remedies)} automatic fix(es) (log: {failed_log.name}):[/yellow]")
+        for remedy in remedies:
+            console.print(f"  [yellow]• {remedy}[/yellow]")
+
+
 def run_headless_build(
     unity_editor_path: Path,
     project_path: Path,
     output_apk_path: Path,
     log_file_path: Path | None = None,
+    original_data_dir: Path | None = None,
 ) -> Path:
     """Invoke Unity in headless batchmode to compile the Android APK."""
     if not unity_editor_path.is_file():
@@ -191,8 +305,9 @@ def run_headless_build(
     # Package resolution may recreate Library/PackageCache after the project
     # patch phase. Sanitize resolved SRP sources immediately before Unity
     # starts compiling assemblies.
-    from .project_patcher import sanitize_render_pipeline_package_apis
+    from .project_patcher import sanitize_render_pipeline_package_apis, strip_generated_decompiled_artifacts
     sanitize_render_pipeline_package_apis(project_path, unity_version)
+    strip_generated_decompiled_artifacts(project_path)
     cmd = [
         str(unity_editor_path),
         "-batchmode",
@@ -214,18 +329,10 @@ def run_headless_build(
 
     console.print(f"[bold cyan]Launching Unity headless build...[/bold cyan]")
 
-    from ..toolchain.env import get_unity_env
-    env = get_unity_env()
-
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
-    returncode = _monitor_build_process(proc, log_file_path, "Compiling Android APK")
-
-    if not _verify_build_success(returncode, output_apk_path, log_file_path, "Android"):
-        err_msg = f"Unity headless build failed with exit code {returncode}."
-        err_msg += _read_build_diagnostics(log_file_path)
-        if log_file_path.exists():
-            err_msg += f" See log: {log_file_path}"
-        raise UnityBuildError(err_msg)
+    _run_build_with_self_healing(
+        cmd, project_path, output_apk_path, log_file_path,
+        "Android", "Compiling Android APK", original_data_dir,
+    )
 
     console.print(f"[bold green]APK built successfully at: {output_apk_path}[/bold green]")
     return output_apk_path
@@ -236,6 +343,7 @@ def run_headless_linux_build(
     project_path: Path,
     output_bin_path: Path,
     log_file_path: Path | None = None,
+    original_data_dir: Path | None = None,
 ) -> Path:
     """Invoke Unity in headless batchmode to compile a native Linux Standalone build."""
     if not unity_editor_path.is_file():
@@ -257,8 +365,9 @@ def run_headless_linux_build(
     UnityManager.patch_bee_backend(unity_editor_path)
 
     unity_version = _get_project_unity_version(project_path)
-    from .project_patcher import sanitize_render_pipeline_package_apis
+    from .project_patcher import sanitize_render_pipeline_package_apis, strip_generated_decompiled_artifacts
     sanitize_render_pipeline_package_apis(project_path, unity_version)
+    strip_generated_decompiled_artifacts(project_path)
     cmd = [
         str(unity_editor_path),
         "-batchmode",
@@ -280,18 +389,10 @@ def run_headless_linux_build(
 
     console.print(f"[bold cyan]Compiling native Linux Standalone (compiling OpenGL & Vulkan shaders)...[/bold cyan]")
 
-    from ..toolchain.env import get_unity_env
-    env = get_unity_env()
-
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
-    returncode = _monitor_build_process(proc, log_file_path, "Compiling Linux Standalone")
-
-    if not _verify_build_success(returncode, output_bin_path, log_file_path, "Linux"):
-        err_msg = f"Unity headless Linux build failed with exit code {returncode}."
-        err_msg += _read_build_diagnostics(log_file_path)
-        if log_file_path.exists():
-            err_msg += f" See log: {log_file_path}"
-        raise UnityBuildError(err_msg)
+    _run_build_with_self_healing(
+        cmd, project_path, output_bin_path, log_file_path,
+        "Linux", "Compiling Linux Standalone", original_data_dir,
+    )
 
     console.print(f"[bold green]Linux Standalone built successfully at: {output_bin_path}[/bold green]")
     return output_bin_path

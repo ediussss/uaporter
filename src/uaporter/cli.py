@@ -191,6 +191,7 @@ def port(game_dir: Path, target: str, output: Path | None, force_decompile: bool
             unity_editor_path=editor_path,
             project_path=project_dir,
             output_bin_path=bin_dest,
+            original_data_dir=report.data_dir,
         )
 
         # Copy external configs (e.g. steam_appid.txt, .ini, .cfg) to output directory
@@ -239,6 +240,7 @@ def port(game_dir: Path, target: str, output: Path | None, force_decompile: bool
             unity_editor_path=editor_path,
             project_path=project_dir,
             output_apk_path=apk_dest,
+            original_data_dir=report.data_dir,
         )
 
         # Sign APK with debug keystore

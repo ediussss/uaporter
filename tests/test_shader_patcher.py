@@ -1315,3 +1315,87 @@ def test_runtime_shim_exception_filter_and_shader_healing(tmp_path: Path):
     assert "HealRendererShaders();" in content
     assert "Hidden/InternalErrorShader" in content
 
+
+
+def test_classify_package_dll_keeps_third_party_postprocessing():
+    """Third-party DLLs with package-like names must not be treated as Unity packages."""
+    from uaporter.android.project_patcher import _classify_package_dll
+
+    assert _classify_package_dll("Kino.Postprocessing.dll") is None
+    assert _classify_package_dll("MyGame.TMProExtensions.dll") is None
+    assert _classify_package_dll("Unity.Postprocessing.Runtime.dll") == "pp"
+    assert _classify_package_dll("Unity.TextMeshPro.dll") == "tmp"
+    assert _classify_package_dll("Unity.RenderPipelines.Universal.Runtime.dll") == "srp"
+    assert _classify_package_dll("UnityEngine.UI.dll") == "ugui"
+
+
+def test_strip_generated_decompiled_artifacts(tmp_path: Path):
+    """Source-generated and compiler-reserved types are removed; real scripts are kept."""
+    from uaporter.android.project_patcher import strip_generated_decompiled_artifacts
+
+    scripts = tmp_path / "Assets" / "Scripts" / "Assembly-CSharp"
+    scripts.mkdir(parents=True)
+    gen = scripts / "UnitySourceGeneratedAssemblyMonoScriptTypes_v1.cs"
+    gen.write_text(
+        "[CompilerGenerated]\ninternal class UnitySourceGeneratedAssemblyMonoScriptTypes_v1\n{\n"
+        "\tprivate struct MonoScriptData\n\t{\n\t}\n}\n",
+        encoding="utf-8",
+    )
+    (scripts / "UnitySourceGeneratedAssemblyMonoScriptTypes_v1.cs.meta").write_text("guid: x", encoding="utf-8")
+    reserved = scripts / "IsReadOnlyAttribute.cs"
+    reserved.write_text(
+        "namespace System.Runtime.CompilerServices\n{\n\t[CompilerGenerated]\n\t[Embedded]\n"
+        "\tinternal sealed class IsReadOnlyAttribute : Attribute\n\t{\n\t}\n}\n",
+        encoding="utf-8",
+    )
+    real = scripts / "Player.cs"
+    real.write_text(
+        "namespace Game\n{\n\tpublic class Player : MonoBehaviour\n\t{\n\t}\n}\n", encoding="utf-8"
+    )
+    mixed = scripts / "Mixed.cs"
+    mixed.write_text(
+        "internal class UnitySourceGeneratedAssemblyMonoScriptTypes_v2 { }\npublic class Keep { }\n",
+        encoding="utf-8",
+    )
+
+    patches = strip_generated_decompiled_artifacts(tmp_path)
+
+    assert not gen.exists()
+    assert not (scripts / "UnitySourceGeneratedAssemblyMonoScriptTypes_v1.cs.meta").exists()
+    assert not reserved.exists()
+    assert real.exists()
+    assert mixed.exists()
+    assert len(patches) == 2
+
+
+def test_self_heal_restores_missing_assembly(tmp_path: Path):
+    """A CS0246 namespace error restores the defining DLL from the original game's Managed/."""
+    from uaporter.android.builder import _self_heal_compile_errors
+
+    proj = tmp_path / "Proj"
+    (proj / "Assets").mkdir(parents=True)
+    data_dir = tmp_path / "Game_Data"
+    managed = data_dir / "Managed"
+    managed.mkdir(parents=True)
+    (managed / "Kino.Postprocessing.dll").write_bytes(b"MZ\x00Kino\x00Glitch\x00")
+    (managed / "Other.dll").write_bytes(b"MZ\x00Something\x00")
+    log = proj / "build.log"
+    log.write_text(
+        "Assets/Scripts/PostProcessManager.cs(5,7): error CS0246: The type or namespace name 'Kino' could not be found\n",
+        encoding="utf-8",
+    )
+
+    remedies = _self_heal_compile_errors(log, proj, data_dir)
+
+    assert any("Kino.Postprocessing.dll" in r for r in remedies)
+    assert (proj / "Assets" / "Plugins" / "Managed" / "Kino.Postprocessing.dll").is_file()
+    assert not (proj / "Assets" / "Plugins" / "Managed" / "Other.dll").exists()
+
+
+def test_unity6_packages_use_bundled_textmeshpro():
+    """Unity 6 bundles TextMeshPro in com.unity.ugui 2.0.0."""
+    from uaporter.android.project_patcher import get_essential_packages_for_unity
+    from uaporter.core.models import UnityVersion
+
+    pkgs = get_essential_packages_for_unity(UnityVersion(6000, 0, 58, "f2"))
+    assert pkgs == {"com.unity.ugui": "2.0.0"}
