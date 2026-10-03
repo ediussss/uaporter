@@ -443,6 +443,48 @@ def test_sanitize_render_pipeline_apis_preserves_local_override_on_rerun(
     )
 
 
+def test_sanitize_render_pipeline_apis_matches_renderer_core_dependency(
+    tmp_path: Path,
+):
+    from uaporter.android.project_patcher import sanitize_render_pipeline_package_apis
+    from uaporter.core.models import UnityVersion
+
+    cache = tmp_path / "Library" / "PackageCache"
+    urp = cache / "com.unity.render-pipelines.universal@7.1.8"
+    core_old = cache / "com.unity.render-pipelines.core@7.1.8"
+    core_required = cache / "com.unity.render-pipelines.core@7.3.1"
+    for package in (urp, core_old, core_required):
+        (package / "Editor").mkdir(parents=True)
+
+    (urp / "package.json").write_text(
+        json.dumps({
+            "name": "com.unity.render-pipelines.universal",
+            "version": "7.1.8",
+            "dependencies": {"com.unity.render-pipelines.core": "7.3.1"},
+        }),
+        encoding="utf-8",
+    )
+    for package, name, version in (
+        (core_old, "com.unity.render-pipelines.core", "7.1.8"),
+        (core_required, "com.unity.render-pipelines.core", "7.3.1"),
+    ):
+        (package / "package.json").write_text(
+            json.dumps({"name": name, "version": version}),
+            encoding="utf-8",
+        )
+    (urp / "Editor" / "UniversalRenderPipelineCameraEditor.cs").write_text(
+        "class X { public void RemoveComponent(Camera camera) {} }\n",
+        encoding="utf-8",
+    )
+
+    sanitize_render_pipeline_package_apis(
+        tmp_path, UnityVersion(2019, 4, 8, "f1")
+    )
+
+    local_core = tmp_path / "UAPorterPackages" / "com.unity.render-pipelines.core"
+    assert json.loads((local_core / "package.json").read_text())["version"] == "7.3.1"
+
+
 def test_disable_resolution_dialog(tmp_path: Path):
     """Test that displayResolutionDialog: 1 is changed to 0 and defaultCursor is sanitized in ProjectSettings.asset."""
     from uaporter.android.project_patcher import disable_resolution_dialog
@@ -1508,4 +1550,3 @@ def test_sanitize_tmp_font_assets_and_packages(tmp_path: Path):
 
     cs_res = prebuild_cs.read_text(encoding="utf-8")
     assert "fontAsset.atlasTexture != null" in cs_res
-

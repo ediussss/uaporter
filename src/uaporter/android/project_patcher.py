@@ -632,7 +632,7 @@ def sanitize_render_pipeline_package_apis(
         project_path / "Packages",
         project_path / "UAPorterPackages",
     ]
-    package_dirs_by_name: dict[str, Path] = {}
+    package_candidates: dict[str, list[Path]] = {}
     for root in package_roots:
         if not root.is_dir():
             continue
@@ -645,17 +645,71 @@ def sanitize_render_pipeline_package_apis(
                 "com.unity.render-pipelines.universal",
                 "com.unity.render-pipelines.lightweight",
             }:
-                # Prefer an existing local override over a generated cache
-                # copy. It is the durable source Unity must import.
-                if package_name not in package_dirs_by_name or (
-                    package_dir.parent.name == "UAPorterPackages"
-                ):
-                    package_dirs_by_name[package_name] = package_dir
+                package_candidates.setdefault(package_name, []).append(package_dir)
+
+    def package_version(package_dir: Path) -> str | None:
+        try:
+            metadata = json.loads((package_dir / "package.json").read_text(encoding="utf-8"))
+            version = metadata.get("version")
+            return version if isinstance(version, str) else None
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def package_metadata(package_dir: Path) -> dict:
+        try:
+            metadata = json.loads((package_dir / "package.json").read_text(encoding="utf-8"))
+            return metadata if isinstance(metadata, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    patches: list[str] = []
+    package_dirs_by_name: dict[str, Path] = {}
+    for package_name, candidates in package_candidates.items():
+        package_dirs_by_name[package_name] = next(
+            (path for path in candidates if path.parent.name == "UAPorterPackages"),
+            candidates[0],
+        )
+
+    # SRP packages are a dependency graph, not independent editor-version
+    # pins. Prefer the Core package version required by the selected renderer
+    # (URP/LWRP/HDRP) whenever that exact cache copy exists.
+    renderer_names = (
+        "com.unity.render-pipelines.universal",
+        "com.unity.render-pipelines.lightweight",
+        "com.unity.render-pipelines.high-definition",
+    )
+    for renderer_name in renderer_names:
+        renderer = package_dirs_by_name.get(renderer_name)
+        if not renderer:
+            continue
+        required_core = package_metadata(renderer).get("dependencies", {}).get(
+            "com.unity.render-pipelines.core"
+        )
+        if not isinstance(required_core, str):
+            continue
+        core = next(
+            (
+                path
+                for path in package_candidates.get(
+                    "com.unity.render-pipelines.core", []
+                )
+                if package_version(path) == required_core
+            ),
+            None,
+        )
+        if core:
+            package_dirs_by_name["com.unity.render-pipelines.core"] = core
+        elif package_version(package_dirs_by_name.get(
+            "com.unity.render-pipelines.core", Path("")
+        )) != required_core:
+            patches.append(
+                f"SRP dependency unresolved: {renderer_name} requires Core {required_core}"
+            )
+        break
+
     package_dirs = list(package_dirs_by_name.values())
     if not package_dirs:
         return []
-
-    patches: list[str] = []
 
     # Patch outdated asmdef references in packages (e.g. LWRP 2018 referencing com.unity.postprocessing.Runtime)
     for package_dir in package_dirs:
@@ -4237,7 +4291,7 @@ namespace UAPorter.Runtime
                                                 FieldInfo vField = pObj.GetType().GetField("Value", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
                                                 if (vField != null && vField.GetValue(pObj) == null)
                                                 {
-                                                    vField.SetValue(pObj, new List<string>());
+                                                    vField.SetValue(pObj, new System.Collections.Generic.List<string>());
                                                 }
                                             }
                                         }
@@ -4971,4 +5025,3 @@ def sanitize_tmp_font_assets_and_packages(project_path: Path) -> list[str]:
                     patches.append(f"Patched TMP pre-build safety in {cs_file.name}")
 
     return patches
-

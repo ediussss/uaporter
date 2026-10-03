@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from pathlib import Path
+import time
 from rich.console import Console
 
 from ..core.models import ScanReport
@@ -68,7 +69,18 @@ def decompile_game(
 
     # Patch missing assemblies and dependencies
     from .project_patcher import patch_decompiled_project
+    assets_dir = output_project_path / "Assets"
+    asset_count = sum(1 for path in assets_dir.rglob("*") if path.is_file())
+    console.print(
+        f"[cyan]Preparing extracted Unity project ({asset_count:,} files): "
+        "analyzing assemblies, packages, scenes, and shaders...[/cyan]"
+    )
+    patch_started = time.monotonic()
     patches = patch_decompiled_project(output_project_path, report.data_dir)
+    console.print(
+        f"[green]Project preparation finished in "
+        f"{time.monotonic() - patch_started:.1f}s.[/green]"
+    )
     for p in patches:
         console.print(f"  [dim]• {p}[/dim]")
 
