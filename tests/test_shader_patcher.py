@@ -1435,3 +1435,77 @@ def test_repair_tuple_collection_calls(tmp_path: Path):
     assert '_map.Add("a", 1);' in result
     assert "local.Add((1, 2));" in result
     assert repair_tuple_collection_calls(tmp_path) == []
+
+
+def test_ensure_editor_build_scenes(tmp_path: Path):
+    """Empty m_Scenes in EditorBuildSettings.asset is populated with discovered scenes, ordering level0 first."""
+    from uaporter.android.project_patcher import ensure_editor_build_scenes
+
+    proj = tmp_path / "Proj"
+    scenes_dir = proj / "Assets" / "Scenes"
+    scenes_dir.mkdir(parents=True)
+    settings_dir = proj / "ProjectSettings"
+    settings_dir.mkdir(parents=True)
+
+    # Create dummy scene files
+    (scenes_dir / "level2.unity").write_text("%YAML 1.1\nScene:", encoding="utf-8")
+    (scenes_dir / "level0.unity").write_text("%YAML 1.1\nScene:", encoding="utf-8")
+    (scenes_dir / "level1.unity").write_text("%YAML 1.1\nScene:", encoding="utf-8")
+    (scenes_dir / "level0.unity.meta").write_text("guid: a5bb1a799a129164486148b281f8f38f\n", encoding="utf-8")
+
+    settings_file = settings_dir / "EditorBuildSettings.asset"
+    settings_file.write_text(
+        "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_ObjectHideFlags: 0\n  serializedVersion: 2\n  m_Scenes: []\n  m_configObjects: {}\n",
+        encoding="utf-8",
+    )
+
+    patches = ensure_editor_build_scenes(proj)
+    assert patches
+    content = settings_file.read_text(encoding="utf-8")
+    assert "Assets/Scenes/level0.unity" in content
+    assert "a5bb1a799a129164486148b281f8f38f" in content
+    # level0 must appear before level1 and level2
+    idx0 = content.find("level0.unity")
+    idx1 = content.find("level1.unity")
+    idx2 = content.find("level2.unity")
+    assert idx0 < idx1 < idx2
+    # Second run is idempotent
+    assert ensure_editor_build_scenes(proj) == []
+
+
+def test_sanitize_tmp_font_assets_and_packages(tmp_path: Path):
+    """TMP font assets with m_ClearDynamicDataOnBuild: 1 and deadbeef atlas textures are sanitized to 0 and []."""
+    from uaporter.android.project_patcher import sanitize_tmp_font_assets_and_packages
+
+    proj = tmp_path / "Proj"
+    assets_dir = proj / "Assets" / "Fonts"
+    assets_dir.mkdir(parents=True)
+    pkg_dir = proj / "Library" / "PackageCache" / "com.unity.ugui@2.0.0" / "Editor" / "TMP"
+    pkg_dir.mkdir(parents=True)
+
+    font_file = assets_dir / "NotoSerif.asset"
+    font_file.write_text(
+        "%YAML 1.1\n"
+        "MonoBehaviour:\n"
+        "  m_ClearDynamicDataOnBuild: 1\n"
+        "  m_AtlasTextures:\n"
+        "  - {fileID: 0, guid: 0000000deadbeef15deadf00d0000000, type: 3}\n",
+        encoding="utf-8",
+    )
+
+    prebuild_cs = pkg_dir / "TMP_PreBuildProcessor.cs"
+    prebuild_cs.write_text(
+        "if (fontAsset != null && fontAsset.clearDynamicDataOnBuild && fontAsset.atlasTexture.width != 0) {}\n",
+        encoding="utf-8",
+    )
+
+    patches = sanitize_tmp_font_assets_and_packages(proj)
+    assert len(patches) >= 2
+
+    font_res = font_file.read_text(encoding="utf-8")
+    assert "m_ClearDynamicDataOnBuild: 0" in font_res
+    assert "0000000deadbeef" not in font_res
+
+    cs_res = prebuild_cs.read_text(encoding="utf-8")
+    assert "fontAsset.atlasTexture != null" in cs_res
+

@@ -1,8 +1,14 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Text.RegularExpressions;
 using UnityEditor;
 #if UNITY_2018_1_OR_NEWER
+using UnityEditor.Build;
 using UnityEditor.Build.Reporting;
+#endif
+#if UNITY_5_3_OR_NEWER
+using UnityEditor.SceneManagement;
 #endif
 using UnityEngine;
 
@@ -43,13 +49,8 @@ namespace UAPorter.Editor
 #endif
             PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel24; // Android 7.0+
             
-            // Gather all active scenes
-            EditorBuildSettingsScene[] scenes = EditorBuildSettings.scenes;
-            string[] scenePaths = new string[scenes.Length];
-            for (int i = 0; i < scenes.Length; i++)
-            {
-                scenePaths[i] = scenes[i].path;
-            }
+            TMPFontSanitizer.SanitizeFonts();
+            string[] scenePaths = ResolveBuildScenes();
 
             BuildPlayerOptions buildOptions = new BuildPlayerOptions
             {
@@ -106,13 +107,8 @@ namespace UAPorter.Editor
 
             UnityEngine.Debug.Log(string.Format("[UAPorter] Starting Headless Linux Standalone Build -> {0}", outputPath));
 
-            // Gather all active scenes
-            EditorBuildSettingsScene[] scenes = EditorBuildSettings.scenes;
-            string[] scenePaths = new string[scenes.Length];
-            for (int i = 0; i < scenes.Length; i++)
-            {
-                scenePaths[i] = scenes[i].path;
-            }
+            TMPFontSanitizer.SanitizeFonts();
+            string[] scenePaths = ResolveBuildScenes();
 
             BuildPlayerOptions buildOptions = new BuildPlayerOptions
             {
@@ -150,5 +146,149 @@ namespace UAPorter.Editor
             }
 #endif
         }
+
+        private static string[] ResolveBuildScenes()
+        {
+            List<string> activeScenes = new List<string>();
+            if (EditorBuildSettings.scenes != null)
+            {
+                for (int i = 0; i < EditorBuildSettings.scenes.Length; i++)
+                {
+                    EditorBuildSettingsScene s = EditorBuildSettings.scenes[i];
+                    if (s != null && s.enabled && !string.IsNullOrEmpty(s.path) && File.Exists(s.path))
+                    {
+                        activeScenes.Add(s.path);
+                    }
+                }
+            }
+
+            if (activeScenes.Count == 0)
+            {
+                string[] guids = AssetDatabase.FindAssets("t:Scene");
+                List<string> discovered = new List<string>();
+                for (int i = 0; i < guids.Length; i++)
+                {
+                    string p = AssetDatabase.GUIDToAssetPath(guids[i]);
+                    if (!string.IsNullOrEmpty(p) && p.StartsWith("Assets/") && p.EndsWith(".unity") && File.Exists(p))
+                    {
+                        discovered.Add(p);
+                    }
+                }
+
+                discovered.Sort(CompareScenes);
+
+                if (discovered.Count > 0)
+                {
+                    EditorBuildSettingsScene[] newScenes = new EditorBuildSettingsScene[discovered.Count];
+                    for (int i = 0; i < discovered.Count; i++)
+                    {
+                        newScenes[i] = new EditorBuildSettingsScene(discovered[i], true);
+                        activeScenes.Add(discovered[i]);
+                    }
+                    EditorBuildSettings.scenes = newScenes;
+                    UnityEngine.Debug.Log(string.Format("[UAPorter] Auto-registered {0} scenes into EditorBuildSettings: {1}",
+                        activeScenes.Count, string.Join(", ", activeScenes.ToArray())));
+                }
+            }
+
+            if (activeScenes.Count > 0)
+            {
+                try
+                {
+#if UNITY_5_3_OR_NEWER
+                    EditorSceneManager.OpenScene(activeScenes[0]);
+#else
+                    EditorApplication.OpenScene(activeScenes[0]);
+#endif
+                }
+                catch (Exception ex)
+                {
+                    UnityEngine.Debug.LogWarning("[UAPorter] Could not open entry scene: " + ex.Message);
+                }
+            }
+
+            return activeScenes.ToArray();
+        }
+
+        private static int CompareScenes(string a, string b)
+        {
+            int scoreA = GetSceneScore(a);
+            int scoreB = GetSceneScore(b);
+            if (scoreA != scoreB) return scoreA.CompareTo(scoreB);
+            return string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static int GetSceneScore(string path)
+        {
+            string name = Path.GetFileNameWithoutExtension(path).ToLowerInvariant();
+            if (name == "level0" || name == "scene0" || name == "0") return 0;
+            if (name.Contains("boot") || name.Contains("init")) return 1;
+            if (name.Contains("splash") || name.Contains("intro")) return 2;
+            if (name.Contains("title") || name.Contains("menu") || name.Contains("start")) return 3;
+            if (name.Contains("main")) return 4;
+            Match m = Regex.Match(name, @"^(?:level|scene)?(\d+)$", RegexOptions.IgnoreCase);
+            if (m.Success)
+            {
+                int num;
+                if (int.TryParse(m.Groups[1].Value, out num))
+                {
+                    return 10 + num;
+                }
+            }
+            return 1000;
+        }
     }
+
+#if UNITY_2018_1_OR_NEWER
+    [InitializeOnLoad]
+    public class TMPFontSanitizer : IPreprocessBuildWithReport
+    {
+        public int callbackOrder { get { return -100; } }
+
+        static TMPFontSanitizer()
+        {
+            SanitizeFonts();
+        }
+
+        public void OnPreprocessBuild(BuildReport report)
+        {
+            SanitizeFonts();
+        }
+
+        public static void SanitizeFonts()
+        {
+            try
+            {
+                string[] guids = AssetDatabase.FindAssets("t:TMP_FontAsset");
+                for (int i = 0; i < guids.Length; i++)
+                {
+                    string path = AssetDatabase.GUIDToAssetPath(guids[i]);
+                    if (string.IsNullOrEmpty(path)) continue;
+
+                    UnityEngine.Object fontObj = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(path);
+                    if (fontObj == null) continue;
+
+                    SerializedObject so = new SerializedObject(fontObj);
+                    SerializedProperty clearProp = so.FindProperty("m_ClearDynamicDataOnBuild");
+                    if (clearProp != null && clearProp.boolValue)
+                    {
+                        clearProp.boolValue = false;
+                        so.ApplyModifiedPropertiesWithoutUndo();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                UnityEngine.Debug.LogWarning("[UAPorter] TMPFontSanitizer caught: " + ex.Message);
+            }
+        }
+    }
+#else
+    public static class TMPFontSanitizer
+    {
+        public static void SanitizeFonts()
+        {
+        }
+    }
+#endif
 }

@@ -28,9 +28,9 @@ def _confirm_existing_build_replacement(
     )
     if not rebuild:
         console.print(
-            "[yellow]Existing project kept. Cancelling to avoid reusing a previous port.[/yellow]"
+            "[cyan]Proceeding with existing decompiled project...[/cyan]"
         )
-        raise click.Abort()
+        return False
 
     resolved_output = output.resolve()
     if resolved_output in {

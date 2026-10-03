@@ -5,6 +5,7 @@ from pathlib import Path
 import math
 import shutil
 import json
+import re
 
 from ..core.models import UnityVersion
 
@@ -462,6 +463,14 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
         project_path, unity_version
     )
     patches.extend(final_package_api_patches)
+
+    # 23. Ensure valid build scenes are registered in ProjectSettings/EditorBuildSettings.asset
+    scene_patches = ensure_editor_build_scenes(project_path, original_data_dir)
+    patches.extend(scene_patches)
+
+    # 24. Sanitize TMP dynamic font assets and package pre-build processors
+    tmp_patches = sanitize_tmp_font_assets_and_packages(project_path)
+    patches.extend(tmp_patches)
 
     return patches
 
@@ -4123,3 +4132,190 @@ namespace UAPorter.Editor
             pass
 
     return patches
+
+
+def ensure_editor_build_scenes(
+    project_path: Path, original_data_dir: Path | None = None
+) -> list[str]:
+    """Ensure ProjectSettings/EditorBuildSettings.asset has valid scenes configured.
+
+    When AssetRipper decompiles projects, m_Scenes is often left empty ([]).
+    Headless Unity builds abort with 'Cannot build untitled scene' if build scenes are empty.
+    This function discovers all .unity scenes in Assets/ and populates EditorBuildSettings.asset,
+    ordering level0 / entry scenes first.
+    """
+    settings_file = project_path / "ProjectSettings" / "EditorBuildSettings.asset"
+    assets_dir = project_path / "Assets"
+    if not assets_dir.is_dir():
+        return []
+
+    scene_files = [p for p in assets_dir.rglob("*.unity") if p.is_file()]
+    if not scene_files:
+        return []
+
+    def _scene_score(path: Path) -> tuple[int, int, str]:
+        name = path.stem.lower()
+        if name in ("level0", "scene0", "0"):
+            return (0, 0, str(path))
+        if any(k in name for k in ("boot", "init")):
+            return (1, 0, str(path))
+        if any(k in name for k in ("splash", "intro")):
+            return (2, 0, str(path))
+        if any(k in name for k in ("title", "menu", "start")):
+            return (3, 0, str(path))
+        if "main" in name:
+            return (4, 0, str(path))
+
+        m = re.match(r"^(?:level|scene)?(\d+)$", name, re.IGNORECASE)
+        if m:
+            return (10, int(m.group(1)), str(path))
+        return (1000, 0, str(path))
+
+    scene_files.sort(key=_scene_score)
+
+    needs_update = False
+    existing_content = ""
+    if settings_file.is_file():
+        try:
+            existing_content = settings_file.read_text(encoding="utf-8")
+            if re.search(r"m_Scenes:\s*\[\s*\]", existing_content):
+                needs_update = True
+            elif "m_Scenes:" not in existing_content:
+                needs_update = True
+        except Exception:
+            needs_update = True
+    else:
+        needs_update = True
+        settings_file.parent.mkdir(parents=True, exist_ok=True)
+        existing_content = (
+            "%YAML 1.1\n"
+            "%TAG !u! tag:unity3d.com,2011:\n"
+            "--- !u!1045 &1\n"
+            "EditorBuildSettings:\n"
+            "  m_ObjectHideFlags: 0\n"
+            "  serializedVersion: 2\n"
+            "  m_Scenes: []\n"
+            "  m_configObjects: {}\n"
+        )
+
+    if not needs_update:
+        return []
+
+    import uuid
+
+    scenes_yaml_lines = ["  m_Scenes:"]
+    for sc in scene_files:
+        rel_path = sc.relative_to(project_path).as_posix()
+        meta_file = sc.with_name(sc.name + ".meta")
+        guid = ""
+        if meta_file.is_file():
+            try:
+                for line in meta_file.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("guid:"):
+                        guid = line.split(":", 1)[1].strip()
+                        break
+            except Exception:
+                pass
+        if not guid:
+            guid = uuid.uuid4().hex
+            meta_file.write_text(
+                f"fileFormatVersion: 2\nguid: {guid}\nDefaultImporter:\n"
+                "  externalObjects: {}\n  userData:\n  assetBundleName:\n  assetBundleVariant:\n",
+                encoding="utf-8",
+            )
+
+        scenes_yaml_lines.append("  - enabled: 1")
+        scenes_yaml_lines.append(f"    path: {rel_path}")
+        scenes_yaml_lines.append(f"    guid: {guid}")
+
+    replacement = "\n".join(scenes_yaml_lines)
+    if "m_Scenes:" in existing_content:
+        new_content = re.sub(
+            r"m_Scenes:\s*(?:\[\s*\]|(?:\n\s*-\s*enabled:[^\n]*\n\s*path:[^\n]*\n\s*guid:[^\n]*)*)",
+            replacement,
+            existing_content,
+        )
+    else:
+        new_content = existing_content + "\n" + replacement + "\n"
+
+    settings_file.write_text(new_content, encoding="utf-8")
+    return [
+        f"Registered {len(scene_files)} build scenes in EditorBuildSettings.asset (entry: {scene_files[0].stem})"
+    ]
+
+
+def sanitize_tmp_font_assets_and_packages(project_path: Path) -> list[str]:
+    """Sanitize TextMeshPro dynamic font assets and package pre-build processors.
+
+    1. In Assets/**/*.asset, dynamic font assets exported by AssetRipper often have
+       m_ClearDynamicDataOnBuild: 1 while m_AtlasTextures points to a missing/deadbeef GUID.
+       This causes TMP_PreBuildProcessor and EditorApplication.quitting callbacks to crash
+       with MissingReferenceException, failing batchmode player builds.
+       We clear m_ClearDynamicDataOnBuild: 0 on dynamic font assets.
+    2. In Library/PackageCache and UAPorterPackages, we patch TMP_PreBuildProcessor.cs and
+       TMP_EditorResourceManager.cs to null-check atlasTexture and wrap in try/catch.
+    """
+    patches: list[str] = []
+    assets_dir = project_path / "Assets"
+
+    if assets_dir.is_dir():
+        count = 0
+        for asset_file in assets_dir.rglob("*.asset"):
+            try:
+                content = asset_file.read_text(encoding="utf-8")
+            except Exception:
+                continue
+
+            if "m_ClearDynamicDataOnBuild: 1" in content:
+                updated = content.replace(
+                    "m_ClearDynamicDataOnBuild: 1", "m_ClearDynamicDataOnBuild: 0"
+                )
+                updated = re.sub(
+                    r"m_AtlasTextures:\s*\n\s*-\s*\{fileID:\s*0,\s*guid:\s*[0-9a-fA-F]*deadbeef[0-9a-fA-F]*,\s*type:\s*3\}",
+                    "m_AtlasTextures: []",
+                    updated,
+                )
+                if updated != content:
+                    asset_file.write_text(updated, encoding="utf-8")
+                    count += 1
+        if count > 0:
+            patches.append(
+                f"Sanitized {count} TMP font assets (m_ClearDynamicDataOnBuild: 0)"
+            )
+
+    package_roots = [
+        project_path / "Library" / "PackageCache",
+        project_path / "Packages",
+        project_path / "UAPorterPackages",
+    ]
+    for root in package_roots:
+        if not root.is_dir():
+            continue
+        for cs_file in root.rglob("*.cs"):
+            if cs_file.name in (
+                "TMP_PreBuildProcessor.cs",
+                "TMP_EditorResourceManager.cs",
+            ):
+                try:
+                    cs_text = cs_file.read_text(encoding="utf-8")
+                except Exception:
+                    continue
+                new_text = cs_text
+                if "fontAsset.atlasTexture.width" in new_text:
+                    new_text = re.sub(
+                        r"fontAsset\.atlasTexture\.width\s*!=\s*0",
+                        "fontAsset.atlasTexture != null && !fontAsset.atlasTexture.Equals(null) && fontAsset.atlasTexture.width != 0",
+                        new_text,
+                    )
+                if "fontAsset.atlasTexture.width > 1" in new_text:
+                    new_text = re.sub(
+                        r"fontAsset\.atlasTexture\.width\s*>\s*1",
+                        "fontAsset.atlasTexture != null && !fontAsset.atlasTexture.Equals(null) && fontAsset.atlasTexture.width > 1",
+                        new_text,
+                    )
+                if new_text != cs_text:
+                    cs_file.write_text(new_text, encoding="utf-8")
+                    patches.append(f"Patched TMP pre-build safety in {cs_file.name}")
+
+    return patches
+

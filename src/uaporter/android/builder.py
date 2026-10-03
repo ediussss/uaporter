@@ -240,6 +240,16 @@ def _self_heal_compile_errors(log_file_path: Path, project_path: Path, original_
             present.add(dll.name.lower())
             remedies.append(f"Restored assembly {dll.name} providing '{name}'")
 
+    # 4. Empty scene list ("Cannot build untitled scene")
+    if "Cannot build untitled scene" in log or "untitled scene" in log.lower():
+        from .project_patcher import ensure_editor_build_scenes
+        remedies.extend(ensure_editor_build_scenes(project_path, original_data_dir))
+
+    # 5. TMP Font asset missing reference exception
+    if "m_AtlasTextures of TMP_FontAsset" in log:
+        from .project_patcher import sanitize_tmp_font_assets_and_packages
+        remedies.extend(sanitize_tmp_font_assets_and_packages(project_path))
+
     return remedies
 
 
