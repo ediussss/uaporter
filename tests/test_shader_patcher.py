@@ -1019,17 +1019,26 @@ Material:
         m_Texture: {fileID: 10300, guid: 0000000000000000f000000000000000, type: 2}
 """, encoding="utf-8")
 
-    # Add a .asset file (ScriptableObject) to verify universal normalization to type: 3
+    # Add a .asset file (NativeFormatImporter) to verify preservation of type: 2
     data_guid = "99999999999999999999999999999999"
     (proj / "Assets" / "Data.asset").write_text("dummy", encoding="utf-8")
     (proj / "Assets" / "Data.asset.meta").write_text(f"guid: {data_guid}\nNativeFormatImporter:\n", encoding="utf-8")
     scene_file = proj / "Assets" / "Main.unity"
     scene_file.write_text(f"_data: {{fileID: 11400000, guid: {data_guid}, type: 2}}\n", encoding="utf-8")
 
+    # Add a script reference (MonoImporter) to verify normalization to type: 3
+    script_guid = "88888888888888888888888888888888"
+    (proj / "Assets" / "Game.cs").write_text("class Game {}", encoding="utf-8")
+    (proj / "Assets" / "Game.cs.meta").write_text(f"guid: {script_guid}\nMonoImporter:\n", encoding="utf-8")
+    scene_file.write_text(
+        scene_file.read_text(encoding="utf-8") + f"_script: {{fileID: 11500000, guid: {script_guid}, type: 2}}\n",
+        encoding="utf-8",
+    )
+
     modified = normalize_asset_reference_types(proj)
     assert modified == 3
 
-    # Check that project GUIDs became type: 3
+    # Check that file asset GUIDs became type: 3
     anim_text = anim_file.read_text(encoding="utf-8")
     assert "guid: a1b2c3d4e5f67890a1b2c3d4e5f67890, type: 3" in anim_text
     # Check that engine builtin GUIDs remained type: 2
@@ -1039,8 +1048,11 @@ Material:
     assert "guid: 1234567890abcdef1234567890abcdef, type: 3" in mat_text
     assert "guid: 0000000000000000f000000000000000, type: 2" in mat_text
 
-    # Check that project .asset was normalized to type: 3
-    assert f"guid: {data_guid}, type: 3" in scene_file.read_text(encoding="utf-8")
+    # Check that NativeFormatImporter .asset preserved type: 2
+    scene_text = scene_file.read_text(encoding="utf-8")
+    assert f"guid: {data_guid}, type: 2" in scene_text
+    # Check that script became type: 3
+    assert f"guid: {script_guid}, type: 3" in scene_text
 
 
 def test_sanitize_render_pipeline_settings(tmp_path: Path):

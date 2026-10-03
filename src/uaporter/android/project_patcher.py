@@ -1072,6 +1072,21 @@ def remap_package_guids(
         + list(assets_dir.rglob("*.overrideController"))
     )
 
+    meta_info: dict[str, tuple[str, str]] = {}
+    for meta_file in assets_dir.rglob("*.meta"):
+        try:
+            txt = meta_file.read_text(encoding="utf-8", errors="ignore")
+            gm = re.search(r"guid:\s*([0-9a-fA-F]{32})", txt)
+            if gm:
+                guid = gm.group(1).lower()
+                target_name = meta_file.stem
+                target_ext = Path(target_name).suffix.lower()
+                im = re.search(r"(\w+Importer):", txt)
+                importer = im.group(1) if im else ""
+                meta_info[guid] = (target_ext, importer)
+        except Exception:
+            continue
+
     # Dynamic discovery pass: discover any unexpected DLL GUIDs tied to known class fileIDs
     resource_guid_remap: dict[str, str] = {}
     for file_path in all_target_files:
@@ -1190,14 +1205,15 @@ def remap_package_guids(
             content
         )
 
-        # Universal Asset Reference Normalization:
-        # AssetRipper frequently serializes cross-file dependencies (Sprites, Textures, Materials,
-        # Meshes, AudioClips, ScriptableObjects, AnimationClips) with type: 2 (built-in resource).
-        # Unity resolves type: 2 only against internal engine resource tables; non-built-in GUIDs
-        # fail to resolve and silently become null, causing runtime black screens and NullReferenceExceptions.
+        # Package material / asset reference normalization (preserving type: 2 for NativeFormatImporter)
         def _normalize_ref_type(m: re.Match) -> str:
             g = m.group(2).lower()
             if g in ("0000000000000000f000000000000000", "0000000000000000e000000000000000", "00000000000000000000000000000000"):
+                return m.group(0)
+            target_ext, importer = meta_info.get(g, ("", ""))
+            if importer == "NativeFormatImporter" or target_ext in (
+                ".asset", ".mat", ".anim", ".controller", ".overridecontroller"
+            ):
                 return m.group(0)
             return f"{m.group(1)}3{m.group(3)}"
 
@@ -1275,7 +1291,12 @@ def normalize_asset_reference_types(project_path: Path) -> int:
                     return m.group(0)
 
                 target_ext, importer = meta_info.get(g, ("", ""))
-                expected_type = "3"
+                if importer == "NativeFormatImporter" or target_ext in (
+                    ".asset", ".mat", ".anim", ".controller", ".overridecontroller"
+                ):
+                    expected_type = "2"
+                else:
+                    expected_type = "3"
 
                 if current_type != expected_type:
                     return f"{m.group(1)}{expected_type}{m.group(5)}"

@@ -153,16 +153,21 @@ def port(game_dir: Path, target: str, output: Path | None, force_decompile: bool
         is_directx_only = bool(report.shader_platforms and not has_native_shaders)
 
         if not is_directx_only:
-            # Game already has native Linux OpenGL / Vulkan shaders
-            console.print(f"[bold green]Starting Desktop Linux swap -> {output}[/bold green]")
-            res = swap_to_linux(report, output)
-            console.print(f"[bold green]Done! Ported build ready at: {res}[/bold green]")
-            return
+            # Game already has native Linux OpenGL / Vulkan shaders; try quick runtime player swap first
+            try:
+                console.print(f"[bold green]Starting Desktop Linux swap -> {output}[/bold green]")
+                res = swap_to_linux(report, output)
+                console.print(f"[bold green]Done! Ported build ready at: {res}[/bold green]")
+                return
+            except Exception as exc:
+                console.print(f"\n[bold yellow]Notice: Desktop Linux runtime swap unavailable: {exc}[/bold yellow]")
+                console.print("[cyan]Falling back to full project decompilation and native Linux build via Unity...[/cyan]")
 
-        # Game only contains DirectX shaders: A full native Linux build via Unity is required
-        # to compile all shaders (materials, UI, TextMeshPro, postprocessing) for OpenGL and Vulkan.
-        console.print("\n[bold yellow]Notice: Game only contains DirectX shaders.[/bold yellow]")
-        console.print("[cyan]To produce working OpenGL and Vulkan graphics on Linux (avoiding missing/pink shaders), UAPorter will decompile and compile a native Linux build using Unity.[/cyan]")
+        # A full native Linux build via Unity is required when only DirectX shaders exist
+        # or when a pre-compiled Linux player binary is unavailable for runtime swap.
+        if is_directx_only:
+            console.print("\n[bold yellow]Notice: Game only contains DirectX shaders.[/bold yellow]")
+            console.print("[cyan]To produce working OpenGL and Vulkan graphics on Linux (avoiding missing/pink shaders), UAPorter will decompile and compile a native Linux build using Unity.[/cyan]")
 
         # Fall through to full Unity rebuild for DirectX-only Linux games
         from .toolchain.license_manager import UnityLicenseManager

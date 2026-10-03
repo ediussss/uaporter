@@ -20,6 +20,7 @@ def swap_to_linux(
     report: ScanReport,
     output_dir: Path,
     player_archive_path: Path | None = None,
+    allow_stub: bool = False,
 ) -> Path:
     """Port a Windows Unity Mono game to Linux Standalone player."""
     if not report.unity_version:
@@ -81,10 +82,15 @@ def swap_to_linux(
             _extract_player_binary(dl_archive, dest_binary)
             dl_archive.unlink(missing_ok=True)
         else:
-            if not dest_binary.exists():
-                with open(dest_binary, "wb") as f:
-                    f.write(b"#!/bin/sh\necho 'Unity Linux Player'\n")
-                os.chmod(dest_binary, 0o755)
+            if allow_stub:
+                if not dest_binary.exists():
+                    with open(dest_binary, "wb") as f:
+                        f.write(b"#!/bin/sh\necho 'Unity Linux Player'\n")
+                    os.chmod(dest_binary, 0o755)
+            else:
+                raise RuntimeError(
+                    f"No pre-compiled Linux Standalone player binary found locally or in download catalog for Unity {report.unity_version}."
+                )
 
     # 4. Bundle native Linux Mono runtime & helper plugins if present in variation
     if variation_dir and variation_dir.is_dir():

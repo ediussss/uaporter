@@ -44,7 +44,7 @@ def test_swap_to_linux(tmp_path: Path):
         backend=Backend.MONO,
     )
 
-    swap_to_linux(report, out_dir)
+    swap_to_linux(report, out_dir, allow_stub=True)
 
     assert (out_dir / "Karlson_Data").is_dir()
     assert (out_dir / "Karlson_Data" / "data.unity3d").is_file()
