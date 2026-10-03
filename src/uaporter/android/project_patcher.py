@@ -22,14 +22,32 @@ def _classify_package_dll(dll_name: str) -> str | None:
         return "tmp"
     if lower.startswith("unity.postprocessing"):
         return "pp"
+    if lower.startswith("unity.timeline"):
+        return "timeline"
     if lower in ("unityengine.ui.dll", "unity.ugui.dll"):
         return "ugui"
     if lower.startswith(("unity.renderpipelines.", "unity.shadergraph", "unity.rendering.pixelperfect", "unity.2d.pixelperfect")):
         return "srp"
+    if lower.startswith((
+        "unity.burst",
+        "unity.collections",
+        "unity.mathematics",
+        "unity.jobs",
+        "unity.visualeffectgraph",
+        "unity.rendering.lighttransport",
+        "unity.multiplayer.center",
+        "unity.formats.alembic",
+        "unity.recorder",
+    )):
+        return "unity_pkg"
     return None
 
 
-def get_essential_packages_for_unity(unity_version: UnityVersion | None, is_urp: bool = False) -> dict[str, str]:
+def get_essential_packages_for_unity(
+    unity_version: UnityVersion | None,
+    is_urp: bool = False,
+    is_hdrp: bool = False,
+) -> dict[str, str]:
     """Return essential UPM package versions matching the Unity engine release."""
     if not unity_version or unity_version.major < 2018:
         return {}
@@ -56,7 +74,10 @@ def get_essential_packages_for_unity(unity_version: UnityVersion | None, is_urp:
                 "2.1.3" if unity_version.minor <= 2 else "2.1.7"
             ),
         }
-        if is_urp:
+        if is_hdrp:
+            pkgs["com.unity.render-pipelines.high-definition"] = "7.1.8"
+            pkgs["com.unity.render-pipelines.core"] = "7.1.8"
+        elif is_urp:
             # 7.7.x references GraphicsDeviceType.PlayStation5, which is
             # unavailable in early Unity 2019.4 editors (for example 2019.4.8).
             pkgs["com.unity.render-pipelines.universal"] = "7.1.8"
@@ -68,7 +89,10 @@ def get_essential_packages_for_unity(unity_version: UnityVersion | None, is_urp:
             "com.unity.textmeshpro": "3.0.6",
             "com.unity.postprocessing": "3.1.1",
         }
-        if is_urp:
+        if is_hdrp:
+            pkgs["com.unity.render-pipelines.high-definition"] = "10.10.1"
+            pkgs["com.unity.render-pipelines.core"] = "10.10.1"
+        elif is_urp:
             pkgs["com.unity.render-pipelines.universal"] = "10.10.1"
             pkgs["com.unity.render-pipelines.core"] = "10.10.1"
         return pkgs
@@ -83,14 +107,27 @@ def get_essential_packages_for_unity(unity_version: UnityVersion | None, is_urp:
             "com.unity.2d.sprite": "1.0.0",
             "com.unity.2d.tilemap": "1.0.0",
         }
-        if is_urp:
+        if is_hdrp:
+            pkgs["com.unity.render-pipelines.high-definition"] = graphics_train
+            pkgs["com.unity.render-pipelines.core"] = graphics_train
+            pkgs["com.unity.shadergraph"] = graphics_train
+        elif is_urp:
             pkgs["com.unity.render-pipelines.universal"] = graphics_train
             pkgs["com.unity.render-pipelines.core"] = graphics_train
         return pkgs
     if unity_version.major >= 6000:
         # Unity 6 ships TextMeshPro inside com.unity.ugui 2.0.0; the standalone
         # com.unity.textmeshpro package is deprecated there.
-        return {"com.unity.ugui": "2.0.0"}
+        pkgs = {"com.unity.ugui": "2.0.0"}
+        if is_hdrp:
+            pkgs["com.unity.render-pipelines.high-definition"] = "17.0.4"
+            pkgs["com.unity.render-pipelines.core"] = "17.0.4"
+            pkgs["com.unity.shadergraph"] = "17.0.4"
+        elif is_urp:
+            pkgs["com.unity.render-pipelines.universal"] = "17.0.4"
+            pkgs["com.unity.render-pipelines.core"] = "17.0.4"
+            pkgs["com.unity.shadergraph"] = "17.0.4"
+        return pkgs
     pkgs = {
         "com.unity.ugui": "1.0.0",
         "com.unity.textmeshpro": "3.0.6",
@@ -98,9 +135,17 @@ def get_essential_packages_for_unity(unity_version: UnityVersion | None, is_urp:
     if unity_version.major == 2022:
         pkgs["com.unity.2d.sprite"] = "1.0.0"
         pkgs["com.unity.2d.tilemap"] = "1.0.0"
-        if is_urp:
+        if is_hdrp:
+            pkgs["com.unity.render-pipelines.high-definition"] = "14.0.11"
+            pkgs["com.unity.render-pipelines.core"] = "14.0.11"
+            pkgs["com.unity.shadergraph"] = "14.0.11"
+        elif is_urp:
             pkgs["com.unity.render-pipelines.universal"] = "14.0.11"
             pkgs["com.unity.render-pipelines.core"] = "14.0.11"
+    elif is_hdrp:
+        pkgs["com.unity.render-pipelines.high-definition"] = "16.0.4"
+        pkgs["com.unity.render-pipelines.core"] = "16.0.4"
+        pkgs["com.unity.shadergraph"] = "16.0.4"
     elif is_urp:
         pkgs["com.unity.render-pipelines.universal"] = "16.0.4"
         pkgs["com.unity.render-pipelines.core"] = "16.0.4"
@@ -151,6 +196,47 @@ def is_urp_project(project_path: Path, original_data_dir: Path | None = None) ->
     return False
 
 
+def is_hdrp_project(project_path: Path, original_data_dir: Path | None = None) -> bool:
+    """Detect whether the project utilizes High Definition Render Pipeline (HDRP)."""
+    import re
+    # 1. Check original game Managed/ directory for HDRP assemblies
+    if original_data_dir:
+        managed = original_data_dir / "Managed"
+        if managed.is_dir():
+            for dll in managed.glob("*.dll"):
+                lower = dll.name.lower()
+                if "renderpipelines.high-definition" in lower:
+                    return True
+
+    # 2. Check project Assets for HDRP assemblies
+    assets = project_path / "Assets"
+    if assets.is_dir():
+        for dll in assets.rglob("*.dll"):
+            lower = dll.name.lower()
+            if "renderpipelines.high-definition" in lower:
+                return True
+
+    # 3. Check GraphicsSettings.asset or QualitySettings.asset
+    for settings_name in ("GraphicsSettings.asset", "QualitySettings.asset"):
+        settings_file = project_path / "ProjectSettings" / settings_name
+        if settings_file.is_file():
+            try:
+                content = settings_file.read_text(encoding="utf-8", errors="ignore")
+                if "HDRenderPipeline" in content:
+                    return True
+            except Exception:
+                pass
+
+    # 4. Check for HDRenderPipelineAsset in Assets/
+    if assets.is_dir():
+        if (assets / "MonoBehaviour" / "HDRenderPipelineAsset.asset").is_file():
+            return True
+        for _ in assets.glob("**/HDRenderPipelineAsset*.asset"):
+            return True
+
+    return False
+
+
 def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> list[str]:
     """Patch missing package manifests, assemblies, and dependencies into decompiled project."""
     project_path = project_path.resolve()
@@ -192,7 +278,8 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
     patches.extend(rp_patches)
 
     is_urp = is_urp_project(project_path, original_data_dir)
-    essential_packages = get_essential_packages_for_unity(unity_version, is_urp=is_urp)
+    is_hdrp = is_hdrp_project(project_path, original_data_dir)
+    essential_packages = get_essential_packages_for_unity(unity_version, is_urp=is_urp, is_hdrp=is_hdrp)
     updated_manifest = False
     if unity_version and unity_version.major < 2019:
         # In Unity < 2019, uGUI is built-in (UnityEngine.UI.dll); com.unity.ugui does not exist in UPM.
@@ -215,6 +302,32 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
                 del deps[rp_pkg]
                 updated_manifest = True
                 patches.append(f"Removed unused {rp_pkg} from manifest for non-URP project")
+    if not is_hdrp:
+        for rp_pkg in ("com.unity.render-pipelines.high-definition", "com.unity.render-pipelines.high-definition-config"):
+            if rp_pkg in deps:
+                del deps[rp_pkg]
+                updated_manifest = True
+                patches.append(f"Removed unused {rp_pkg} from manifest for non-HDRP project")
+
+    # Detect Alembic usage and install com.unity.formats.alembic for native abci plugin support
+    has_alembic = False
+    if original_data_dir and original_data_dir.is_dir():
+        for p in original_data_dir.rglob("*.dll"):
+            if "alembic" in p.name.lower() or p.name.lower() == "abci.dll":
+                has_alembic = True
+                break
+    if not has_alembic and assets_dir.is_dir():
+        for p in assets_dir.rglob("*.dll"):
+            if "alembic" in p.name.lower():
+                has_alembic = True
+                break
+
+    if has_alembic:
+        alembic_ver = "2.4.7" if unity_version and unity_version.major >= 2021 else "1.0.5"
+        if "com.unity.formats.alembic" not in deps or deps.get("com.unity.formats.alembic") != alembic_ver:
+            deps["com.unity.formats.alembic"] = alembic_ver
+            updated_manifest = True
+            patches.append(f"Added com.unity.formats.alembic ({alembic_ver}) for native abci support")
 
     for pkg, ver in essential_packages.items():
         if pkg not in deps or (
@@ -222,7 +335,9 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
                 "com.unity.textmeshpro",
                 "com.unity.postprocessing",
                 "com.unity.render-pipelines.universal",
+                "com.unity.render-pipelines.high-definition",
                 "com.unity.render-pipelines.core",
+                "com.unity.shadergraph",
             }
             and deps.get(pkg) != ver
         ):
@@ -255,10 +370,12 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
         except (OSError, json.JSONDecodeError, AttributeError):
             pass
 
-    # 2. If packages provide TextMeshPro, PostProcessing, or URP, extract their GUIDs, remap scenes/prefabs, then clean up redundant DLLs
+    # 2. If packages provide TextMeshPro, PostProcessing, or URP/HDRP, extract their GUIDs, remap scenes/prefabs, then clean up redundant DLLs
     extracted_tmp_guids: set[str] = set()
     extracted_pp_guids: set[str] = set()
     extracted_urp_guids: set[str] = set()
+    extracted_hdrp_guids: set[str] = set()
+    extracted_timeline_guids: set[str] = set()
 
     for item in list(assets_dir.rglob("*.dll")):
         lower = item.name.lower()
@@ -266,9 +383,14 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
         is_tmp = pkg_kind == "tmp"
         is_pp = pkg_kind == "pp"
         is_ugui = pkg_kind == "ugui"
+        is_timeline = pkg_kind == "timeline"
         is_urp_dll = is_urp and pkg_kind == "srp"
+        is_hdrp_dll = is_hdrp and pkg_kind == "srp"
+        is_pkg_dll = pkg_kind == "unity_pkg" and (
+            is_urp or is_hdrp or (unity_version and unity_version.major >= 2019) or any("com.unity." in k for k in deps)
+        )
 
-        if is_tmp or is_pp or is_ugui or is_urp_dll:
+        if is_tmp or is_pp or is_ugui or is_timeline or is_urp_dll or is_hdrp_dll or is_pkg_dll:
             meta = item.with_suffix(".dll.meta")
             if meta.exists():
                 try:
@@ -279,8 +401,12 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
                                 extracted_tmp_guids.add(g)
                             if is_pp:
                                 extracted_pp_guids.add(g)
+                            if is_timeline:
+                                extracted_timeline_guids.add(g)
                             if is_urp_dll:
                                 extracted_urp_guids.add(g)
+                            if is_hdrp_dll:
+                                extracted_hdrp_guids.add(g)
                 except Exception:
                     pass
                 meta.unlink(missing_ok=True)
@@ -309,7 +435,14 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
                     pass
 
     # Remap scenes, prefabs, and ScriptableObjects to official package GUIDs
-    remapped = remap_package_guids(project_path, extracted_tmp_guids, extracted_pp_guids, extracted_urp_guids)
+    remapped = remap_package_guids(
+        project_path,
+        extracted_tmp_guids,
+        extracted_pp_guids,
+        extracted_urp_guids,
+        extracted_hdrp_guids,
+        extracted_timeline_guids,
+    )
     if remapped > 0:
         patches.append(f"Remapped {remapped} scenes/prefabs to official package component GUIDs")
 
@@ -317,6 +450,15 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
     norm_count = normalize_asset_reference_types(project_path)
     if norm_count > 0:
         patches.append(f"Normalized {norm_count} files with invalid type: 2 asset references to type: 3")
+
+    # Clean deadbeef dummy references across scenes, prefabs, and ScriptableObjects
+    deadbeef_cleaned = clean_deadbeef_references(project_path)
+    if deadbeef_cleaned > 0:
+        patches.append(f"Cleaned {deadbeef_cleaned} files with deadbeef dummy references")
+
+    # Sanitize FMOD platform settings so OutputTypeName is never empty
+    fmod_patches = sanitize_fmod_platform_settings(project_path)
+    patches.extend(fmod_patches)
 
     # 3. Copy third-party managed plugins from original game Managed/ into Assets/Plugins/Managed/
     managed_src = original_data_dir / "Managed"
@@ -360,6 +502,10 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
                 shutil.copy2(dll, target)
                 all_existing_dlls.add(lower)
                 patches.append(f"Copied runtime managed assembly: {dll.name}")
+
+    # Clean duplicate package assemblies from Assets/
+    dup_remedies = clean_duplicate_package_assemblies(project_path)
+    patches.extend(dup_remedies)
 
     # 4. Restore authentic TextMeshPro shaders for dummy shaders generated by AssetRipper
     shader_patches = restore_textmeshpro_shaders(project_path)
@@ -631,6 +777,8 @@ def remap_package_guids(
     old_tmp_guid: str | set[str] | None = None,
     old_pp_guid: str | set[str] | None = None,
     old_urp_guid: str | set[str] | None = None,
+    old_hdrp_guid: str | set[str] | None = None,
+    old_timeline_guid: str | set[str] | None = None,
 ) -> int:
     """Remap decompiled scenes, prefabs, and ScriptableObjects from extracted DLL GUIDs to official package GUIDs."""
     import re
@@ -641,6 +789,7 @@ def remap_package_guids(
     elif old_tmp_guid:
         tmp_guids.add(old_tmp_guid)
     tmp_guids.add("67dfb1fdfb2b407222eda8e23ac8b724")
+    tmp_guids.add("89f0137620f6af44b9ba852b4190e64e")
 
     pp_guids: set[str] = set()
     if isinstance(old_pp_guid, set):
@@ -657,18 +806,38 @@ def remap_package_guids(
     urp_guids.add("c88ab7b37c4f350242674d2efd621c19")
     urp_guids.add("57c9a3e5193e26c4b968cc86e528416d")
 
+    hdrp_guids: set[str] = set()
+    if isinstance(old_hdrp_guid, set):
+        hdrp_guids.update(old_hdrp_guid)
+    elif old_hdrp_guid:
+        hdrp_guids.add(old_hdrp_guid)
+    hdrp_guids.add("48132c8dbc97f956e52e75e839ab46f9")
+
+    timeline_guids: set[str] = set()
+    if isinstance(old_timeline_guid, set):
+        timeline_guids.update(old_timeline_guid)
+    elif old_timeline_guid:
+        timeline_guids.add(old_timeline_guid)
+    timeline_guids.add("1f79187d04fa6fdd168e19d4bafe7dfa")
+
     # Mapping of (old_file_id) -> new_guid for TextMeshPro classes in com.unity.textmeshpro
     TMP_MAP = {
         "1453722849": "f4688fdb7df04437aeb418b961361dc5",   # TextMeshProUGUI
-        "1908110080": "9541d86e2fd84c1d9990edf0852d74ab",   # TextMeshPro (3D)
+        "-806885394": "9541d86e2fd84c1d9990edf0852d74ab",   # TextMeshPro (3D)
+        "1908110080": "058cba836c1846c3aa1c5fd2e28aea77",   # TMP_SubMeshUI
+        "708136152": "058cba836c1846c3aa1c5fd2e28aea77",    # TMP_SubMeshUI
         "-667331979": "71c1514a6bd24e1e882cebbe1904ce04",   # TMP_FontAsset
         "-395462249": "2705215ac5b84b70bacc50632be6e391",   # TMP_Settings
         "2019389346": "84a92b25f83d49b9bc132d206b370281",   # TMP_SpriteAsset
         "-1936749209": "ab2114bdc8544297b417dfefe9f1e410",  # TMP_StyleSheet
         "-1620774994": "2da0c512f12947e489f739169773d7ca",  # TMP_InputField
+        "1148083418": "7b743370ac3e4ec2a1668f5455a8ef8a",   # TMP_Dropdown
         "-2031128869": "7b743370ac3e4ec2a1668f5455a8ef8a",  # TMP_Dropdown
-        "708136152": "058cba836c1846c3aa1c5fd2e28aea77",    # TMP_SubMeshUI
+        "1330537494": "07994bfe8b0e4adb97d706de5dea48d5",   # TMP_SubMesh
         "1114903513": "07994bfe8b0e4adb97d706de5dea48d5",   # TMP_SubMesh
+        "-1385168320": "5143f58107604835ab1a5efa2d8818fd",  # TMP_Text
+        "311004786": "32d40088a6124c578ad6b428df586e2e",    # TextContainer
+        "-659140726": "3bda1886f58f4e0ab1139400b160c3ee",   # TMP_Asset
         "2108210716": "54d21f6ece3b46479f0c328f8c6007e0",   # TMP_ColorGradient
     }
 
@@ -697,6 +866,83 @@ def remap_package_guids(
         "2042377659": "11145981673336645838492a2d98e247",  # Renderer2DData / ForwardRendererData
         "938447500": "0b2db86121404754db890f4c8dfe81b2",   # Bloom
         "464656391": "572910c10080c0945a0ef731ccedc739",   # PostProcessData
+    }
+
+    # Mapping of (old_file_id) -> new_guid for HDRP classes in com.unity.render-pipelines.high-definition
+    HDRP_MAP = {
+        "-1264129605": "9008a067f4d626c4d8bc4bc48f04bb89",  # ScreenSpaceAmbientOcclusion
+        "1962162860": "24f077503be6ae942a1e1245dbd53ea9",   # Bloom
+        "-700815840": "a7649d9368d3a5c4ab8ad01a63e04962",   # ChannelMixer
+        "857816914": "598e2d32e2c7b0c418e030c3236d663a",    # ChromaticAberration
+        "1190708334": "e88178bb13f64a54f90d6cd6ef7aa9a1",   # CloudLayer
+        "-166628029": "4b8bcdf71d7fafa419fca1ed162f5fc9",   # ColorAdjustments
+        "255125639": "4bff652df78c97c4f963064ad1f34619",    # ColorCurves
+        "1183341720": "56b145d2b9ee1ac4f846968484e7485a",   # ContactShadows
+        "-1165703961": "aaa3b8214f75b354e9ba2caadd022259",  # DepthOfField
+        "-915460426": "7a7ff42a8c5be6646ad3975f3a54c1eb",   # DiffusionProfileList
+        "1065219060": "2d08ce26990eb1a4a9177b860541e702",   # Exposure
+        "-507041480": "5a6b00fcf518bb94a90b408492e07b44",   # FilmGrain
+        "-889582781": "953beb541740ddc499d005ee80c9ff29",   # Fog
+        "1124509124": "b2686e09ec7aef44bad2843e4416f057",   # DiffusionProfileSettings
+        "721768359": "42ef2681fa3dc8c4fa031f044e68c63f",    # GlobalIllumination
+        "1735579770": "a81bcacc415a1f743bfdf703afc52027",   # GradientSky
+        "121353099": "59b6606ef2548734bb6d11b9d160bc7e",    # HDRISky
+        "-1477671651": "0cf1dab834d4ec34195b920ea7bbf9ec",  # HDRenderPipelineAsset
+        "-1929850180": "781cc897cf8675041a751163b51f97dd",  # HDRPGlobalSettings
+        "1515006073": "7ddcec8a8eb2d684d833ac8f5d26aebd",   # HDShadowSettings
+        "171098337": "8c604242b4dd4c8caa4d1944b94189e0",    # HighQualityLineRenderingVolumeComponent
+        "953525860": "f034cba68ab55e046ae1445a42f18c0e",    # IndirectLightingController
+        "-1030459651": "9c1bfcd0f0fa7b8468f281d6bbbaf320",  # LensDistortion
+        "-1183145384": "da5ab44aadfb1804db5fd470983ac1b8",  # LiftGammaGain
+        "-1574432394": "2f1984a7ac01bf84b86559f7595cdc68",  # LightCluster
+        "-845041482": "32b6af8f7ad32324cb6941c3290e5895",   # MicroShadowing
+        "-1786011289": "bcf384b154398e341b6b29969c078198",  # MotionBlur
+        "119688852": "4b709909182ba0943abef2c49ed59205",    # PaniniProjection
+        "-1634836037": "31394aa05878563408489d5c1688f3a0",  # PathTracing
+        "1024732697": "d877ec3e844f2ca46830012e8e79319b",   # PhysicallyBasedSky
+        "1307542142": "d877a03bef431a847adca8ab343db3e1",   # RayTracingSettings
+        "154871035": "46a79c9cffef5cc469553b1341c2ecdf",    # RecursiveRendering
+        "912522363": "15cc4c5fcb677014ebdc0d8be227b40c",    # ScreenSpaceLensFlare
+        "1526313955": "384c4d03a551c44448145f4093304119",   # ScreenSpaceReflection
+        "-882402113": "5e17fad69ea181b4483974138b566975",   # ScreenSpaceRefraction
+        "-1767529678": "6b24b200358312b4fa1004e2431c2f1f",  # ShadowsMidtonesHighlights
+        "327199121": "0775cbb206825d541bf6c0297ee524ca",    # SplitToning
+        "-1639505835": "464ccca2a3ef3ce429c63a5b5cd3be58",  # SubSurfaceScattering
+        "-536147742": "f086a068d4c5889438831b3ae9afc11c",   # Tonemapping
+        "751547087": "2c1be1b6c95cd2e41b27903b9270817f",    # Vignette
+        "74597781": "0d7593b3a9277ac4696b20006c21dde2",     # VisualEnvironment
+        "-1714817096": "7e9e4ed5a6f56fb4ebd693e39684f36f",  # VolumetricClouds
+        "-1853115972": "a76fd08475e21554b8f284f723dd7cf8",  # WaterRendering
+        "836156603": "b51a78e223a2e504bb88a059b55229ea",    # WhiteBalance
+        "-791748507": "7a68c43fe1f2a47cfa234b5eeaa98012",   # HDAdditionalLightData
+        "-2129603728": "23c1ce4fb46143f46bc5cb5224c934f6",  # HDAdditionalCameraData
+        "253357637": "23c1ce4fb46143f46bc5cb5224c934f6",    # HDAdditionalCameraData
+        "145882206": "d0ef8dc2c2eabfa4e8cb77be57a837c0",    # HDAdditionalReflectionData
+        "1405463422": "041122990f534c38885360da7b438072",   # ComputeMaterialLibrary
+        "986722685": "441482e8936e35048a1dffac814e3ef8",    # StaticLightingSky
+        "1649076965": "d8f6fd535518f5540b4bcc3099582f77",   # WaterSurface
+        "2141352471": "26d6499a6bd256e47b859377446493a1",   # CustomPassVolume
+        "484739172": "26d6499a6bd256e47b859377446493a1",    # CustomPassVolume
+    }
+
+    # Mapping of (old_file_id) -> new_guid for Timeline classes in com.unity.timeline
+    TIMELINE_MAP = {
+        "619702795": "15c38f6fa1940124db1ab7f6fe7268d1",    # SignalEmitter
+        "2024714994": "030f85c3f73729f4f976f66ffb23b875",   # AnimationPlayableAsset
+        "1467732076": "d21dcc2386d650c4597f3633c75a1f98",   # AnimationTrack
+        "661751997": "b46e36075dd1c124a8422c228e75e1fb",    # SignalTrack
+        "-1490623707": "e52de21a22b6dd44c9cc19f810c65059",  # SignalReceiver
+        "46519060": "21bf7f712d84d26478ebe6a299f21738",     # ActivationTrack
+        "442072544": "fde0d25a170598d46a0b9dc16b4527a5",    # ActivationPlayableAsset
+        "-561356381": "d6fa2d92fc1b3f34da284357edf89c3b",   # SignalAsset
+        "337831424": "bfda56da833e2384a9677cd3c976a436",    # TimelineAsset
+        "-1977359656": "4f10dd60657c6004587f237a7e90f8e4",  # AudioPlayableAsset
+        "-2113462093": "8b22792c3b570444eb18cb78c2af3a74",  # AudioTrack
+        "-1670381969": "48853ae485fa386428341ac1ea122570",  # ControlPlayableAsset
+        "-1095772578": "15e0374501f39d54eb30235764636e0e",  # ControlTrack
+        "-1544527758": "d0fc6f5187a81dc47999eefade6f0935",  # GroupTrack
+        "-119666388": "2a16748d9461eae46a725db9776d5390",   # MarkerTrack
+        "1778877366": "82cd92ffc29383742932b27ca414c80f",   # PlayableTrack
     }
 
     # Official com.unity.postprocessing package GUIDs for built-in shaders and compute shaders
@@ -788,6 +1034,10 @@ def remap_package_guids(
                 pp_guids.add(g)
             if fid in URP_MAP and g not in URP_MAP.values():
                 urp_guids.add(g)
+            if fid in HDRP_MAP and g not in HDRP_MAP.values():
+                hdrp_guids.add(g)
+            if fid in TIMELINE_MAP and g not in TIMELINE_MAP.values():
+                timeline_guids.add(g)
 
         # In PostProcessResources assets, map individual shader & compute shader dummy GUIDs to official package GUIDs
         if "PostProcessResources" in file_path.name:
@@ -857,6 +1107,20 @@ def remap_package_guids(
                 pattern = rf"fileID:\s*{re.escape(old_fid)},\s*guid:\s*{re.escape(guid)},\s*type:\s*3"
                 content = re.sub(pattern, f"fileID: 11500000, guid: {new_guid}, type: 3", content)
 
+        for guid in hdrp_guids:
+            if not guid:
+                continue
+            for old_fid, new_guid in HDRP_MAP.items():
+                pattern = rf"fileID:\s*{re.escape(old_fid)},\s*guid:\s*{re.escape(guid)},\s*type:\s*3"
+                content = re.sub(pattern, f"fileID: 11500000, guid: {new_guid}, type: 3", content)
+
+        for guid in timeline_guids:
+            if not guid:
+                continue
+            for old_fid, new_guid in TIMELINE_MAP.items():
+                pattern = rf"fileID:\s*{re.escape(old_fid)},\s*guid:\s*{re.escape(guid)},\s*type:\s*3"
+                content = re.sub(pattern, f"fileID: 11500000, guid: {new_guid}, type: 3", content)
+
         for old_g, new_g in resource_guid_remap.items():
             content = content.replace(old_g, new_g)
 
@@ -897,17 +1161,15 @@ def remap_package_guids(
 
 
 def normalize_asset_reference_types(project_path: Path) -> int:
-    """Normalize invalid type: 2 (built-in resource) references to type: 3 (project asset),
-    while preserving type: 2 for native serialized .asset / ScriptableObject assets.
+    """Normalize invalid type: 2 (built-in resource) references to type: 3 (project asset).
 
     AssetRipper frequently serializes cross-file asset dependencies (Sprites, Textures,
-    Shaders, AudioClips, MonoScripts) with type: 2.
+    Shaders, AudioClips, MonoScripts, ScriptableObjects) with type: 2.
     At runtime and build time, Unity resolves type: 2 exclusively against built-in
-    engine resources; non-built-in GUIDs fail to resolve and silently become null,
-    causing black screens (empty UI / sprites), broken render pipelines, and
-    NullReferenceExceptions in UpdateMaterial / SetAlpha.
-    However, serialized Unity objects (.asset files containing ScriptableObjects / MonoBehaviours)
-    use NativeFormatImporter and must retain type: 2 in scenes and prefabs.
+    engine resources (e.g. unity default resources); non-built-in GUIDs fail to resolve
+    and silently become null, causing black screens (empty UI / missing settings / missing sprites),
+    broken render pipelines, and NullReferenceExceptions in UpdateMaterial / SetAlpha / Audio middleware.
+    All non-builtin GUIDs located in the project must use type: 3.
     """
     import re
     builtin_guids = {
@@ -959,18 +1221,7 @@ def normalize_asset_reference_types(project_path: Path) -> int:
                     return m.group(0)
 
                 target_ext, importer = meta_info.get(g, ("", ""))
-                if target_ext == ".asset" or importer == "NativeFormatImporter":
-                    # ScriptableObjects and serialized objects in .asset files use type: 2
-                    expected_type = "2"
-                elif importer in {
-                    "MonoImporter", "TextureImporter", "AudioImporter",
-                    "ShaderImporter", "ComputeShaderImporter", "PluginImporter", "TrueTypeFontImporter"
-                } or target_ext in {".cs", ".png", ".jpg", ".shader", ".compute", ".dll", ".ogg", ".wav", ".ttf"}:
-                    expected_type = "3"
-                elif fid in {"11500000", "21300000", "2800000", "8300000", "4800000", "7200000", "12800000"}:
-                    expected_type = "3"
-                else:
-                    expected_type = "3"
+                expected_type = "3"
 
                 if current_type != expected_type:
                     return f"{m.group(1)}{expected_type}{m.group(5)}"
@@ -985,6 +1236,132 @@ def normalize_asset_reference_types(project_path: Path) -> int:
                     pass
 
     return modified_files
+
+
+def clean_deadbeef_references(project_path: Path) -> int:
+    """Clean corrupt deadbeef dummy GUID references generated by decompilers.
+
+    AssetRipper replaces unresolvable component and asset references with dummy GUIDs
+    like {fileID: 0, guid: 0000000deadbeef15deadf00d0000000, type: 3}. In component lists,
+    this creates missing script references on GameObjects. In serialized fields, it prevents
+    normal null-coalescing and causes NullReferenceExceptions on awake.
+    """
+    import re
+    cleaned_count = 0
+    assets_dir = project_path / "Assets"
+    if not assets_dir.is_dir():
+        return 0
+
+    target_files = (
+        list(assets_dir.rglob("*.unity"))
+        + list(assets_dir.rglob("*.prefab"))
+        + list(assets_dir.rglob("*.asset"))
+    )
+
+    deadbeef_comp_pattern = re.compile(
+        r'^\s*-\s*component:\s*\{fileID:\s*\d+,\s*guid:\s*[0-9a-fA-F]*deadbeef[0-9a-fA-F]*,\s*type:\s*\d+\}\s*\n',
+        re.MULTILINE
+    )
+    deadbeef_field_pattern = re.compile(
+        r'\{fileID:\s*\d+,\s*guid:\s*[0-9a-fA-F]*deadbeef[0-9a-fA-F]*,\s*type:\s*\d+\}'
+    )
+
+    for file_path in target_files:
+        try:
+            content = file_path.read_text(encoding="utf-8")
+        except Exception:
+            continue
+
+        if "deadbeef" not in content.lower():
+            continue
+
+        new_content = deadbeef_comp_pattern.sub('', content)
+        new_content = deadbeef_field_pattern.sub('{fileID: 0}', new_content)
+
+        if new_content != content:
+            file_path.write_text(new_content, encoding="utf-8")
+            cleaned_count += 1
+
+    return cleaned_count
+
+
+def clean_duplicate_package_assemblies(project_path: Path) -> list[str]:
+    """Remove precompiled assemblies in Assets/ that conflict with official packages.
+
+    AssetRipper often extracts precompiled DLLs (such as Unity.Collections.dll,
+    Unity.Burst.dll, Unity.Mathematics.dll, Unity.Formats.Alembic.Runtime.dll, etc.)
+    into Assets/Plugins/. When official Unity packages providing those assemblies
+    are resolved in Packages/ or Library/PackageCache, duplicate type definitions
+    trigger fatal compiler errors (CS0121 ambiguity, CS0101 already defined,
+    CS0118 namespace used as type).
+    """
+    project_path = project_path.resolve()
+    assets_dir = project_path / "Assets"
+    if not assets_dir.is_dir():
+        return []
+
+    package_cache = project_path / "Library" / "PackageCache"
+    packages_dir = project_path / "Packages"
+    manifest_file = packages_dir / "manifest.json"
+
+    # Known package assembly prefixes / names that conflict with UPM
+    target_names: set[str] = {
+        "unity.burst",
+        "unity.burst.unsafe",
+        "unity.burst.cecil",
+        "unity.collections",
+        "unity.collections.lowlevel.ilsupport",
+        "unity.mathematics",
+        "unity.jobs",
+        "unity.rendering.lighttransport.runtime",
+        "unity.visualeffectgraph.runtime",
+        "unity.formats.alembic.runtime",
+        "unity.recorder",
+        "unity.recorder.base",
+        "unity.recorder.editor",
+        "unity.timeline",
+        "unity.timeline.editor",
+    }
+
+    # Dynamically extract assembly names from PackageCache asmdefs and DLLs
+    if package_cache.is_dir():
+        for asmdef in package_cache.rglob("*.asmdef"):
+            target_names.add(asmdef.stem.lower())
+        for pkg_dll in package_cache.rglob("*.dll"):
+            target_names.add(pkg_dll.stem.lower())
+
+    # Check manifest.json dependencies
+    if manifest_file.is_file():
+        try:
+            with open(manifest_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                deps = data.get("dependencies", {})
+                if "com.unity.formats.alembic" in deps:
+                    target_names.add("unity.formats.alembic.runtime")
+                if "com.unity.burst" in deps:
+                    target_names.update({"unity.burst", "unity.burst.unsafe"})
+                if "com.unity.collections" in deps:
+                    target_names.update({"unity.collections", "unity.collections.lowlevel.ilsupport"})
+                if "com.unity.mathematics" in deps:
+                    target_names.add("unity.mathematics")
+                if "com.unity.timeline" in deps:
+                    target_names.add("unity.timeline")
+        except Exception:
+            pass
+
+    remedies: list[str] = []
+    for dll in list(assets_dir.rglob("*.dll")):
+        stem_lower = dll.stem.lower()
+        if stem_lower in target_names:
+            meta = dll.with_suffix(".dll.meta")
+            try:
+                meta.unlink(missing_ok=True)
+                dll.unlink(missing_ok=True)
+                remedies.append(f"Removed duplicate package assembly: {dll.name}")
+            except Exception:
+                pass
+
+    return remedies
 
 
 def restore_textmeshpro_shaders(project_path: Path) -> list[str]:
@@ -1799,15 +2176,25 @@ def sanitize_render_pipeline_settings(project_path: Path) -> list[str]:
         if asset_found and asset_file and asset_file.is_file():
             try:
                 asset_text = asset_file.read_text(encoding="utf-8", errors="ignore")
-                m_script = re.search(r"m_Script:\s*\{fileID:\s*-?\d+,\s*guid:\s*([0-9a-fA-F]{32})", asset_text)
-                if m_script:
-                    script_guid = m_script.group(1)
-                    script_found = any(
-                        f"guid: {script_guid}" in mf.read_text(encoding="utf-8", errors="ignore")
-                        for mf in project_path.rglob("*.meta")
-                    )
-                    if not script_found:
-                        is_pipeline_broken = True
+                if (
+                    "HDRenderPipelineAsset" in asset_text
+                    or "UniversalRenderPipelineAsset" in asset_text
+                    or "LightweightRenderPipelineAsset" in asset_text
+                ):
+                    is_pipeline_broken = False
+                else:
+                    m_script = re.search(r"m_Script:\s*\{fileID:\s*-?\d+,\s*guid:\s*([0-9a-fA-F]{32})", asset_text)
+                    if m_script:
+                        script_guid = m_script.group(1)
+                        if script_guid in ("48132c8dbc97f956e52e75e839ab46f9", "bf2edee5c58d82540a51f03df9d42094"):
+                            is_pipeline_broken = False
+                        else:
+                            script_found = any(
+                                f"guid: {script_guid}" in mf.read_text(encoding="utf-8", errors="ignore")
+                                for mf in project_path.rglob("*.meta")
+                            )
+                            if not script_found:
+                                is_pipeline_broken = True
             except Exception:
                 pass
 
@@ -1827,6 +2214,34 @@ def sanitize_render_pipeline_settings(project_path: Path) -> list[str]:
             )
             graphics_settings.write_text(content, encoding="utf-8")
             patches.append("Normalized custom render pipeline reference to type: 3 in GraphicsSettings.asset")
+    else:
+        # If m_CustomRenderPipeline is unset ({fileID: 0}), check if project has an HDRP or URP asset in Assets/
+        # and auto-restore the reference to prevent black screens!
+        pipeline_asset = None
+        for p in project_path.glob("Assets/**/HDRenderPipelineAsset*.asset"):
+            pipeline_asset = p
+            break
+        if not pipeline_asset:
+            for p in project_path.glob("Assets/**/UniversalRenderPipelineAsset*.asset"):
+                pipeline_asset = p
+                break
+        if pipeline_asset and pipeline_asset.is_file():
+            meta = pipeline_asset.with_suffix(".asset.meta")
+            if meta.is_file():
+                try:
+                    for line in meta.read_text(encoding="utf-8").splitlines():
+                        if line.startswith("guid:"):
+                            g = line.split(":", 1)[1].strip()
+                            content = re.sub(
+                                r"m_CustomRenderPipeline:\s*\{[^}]+\}",
+                                f"m_CustomRenderPipeline: {{fileID: 11400000, guid: {g}, type: 3}}",
+                                content
+                            )
+                            graphics_settings.write_text(content, encoding="utf-8")
+                            patches.append(f"Restored active render pipeline asset in GraphicsSettings.asset: {pipeline_asset.name}")
+                            break
+                except Exception:
+                    pass
 
     # Ensure essential standard fallback shaders are included in m_AlwaysIncludedShaders
     if "m_AlwaysIncludedShaders:" in content:
@@ -1848,6 +2263,38 @@ def sanitize_render_pipeline_settings(project_path: Path) -> list[str]:
             graphics_settings.write_text(content, encoding="utf-8")
             patches.append("Added Standard and UI fallback shaders to m_AlwaysIncludedShaders")
 
+    return patches
+
+
+def sanitize_fmod_platform_settings(project_path: Path) -> list[str]:
+    """Sanitize FMOD platform settings so OutputTypeName is never empty.
+
+    When AssetRipper decompiles FMOD Studio configurations, OutputTypeName
+    is frequently written as empty (OutputTypeName:). At runtime, FMOD passes
+    this null value into Enum.IsDefined, throwing ArgumentNullException and
+    halting audio initialization, causing black screens after the Unity logo.
+    """
+    import re
+    patches: list[str] = []
+    assets_dir = project_path / "Assets"
+    if not assets_dir.is_dir():
+        return patches
+
+    pattern_output = re.compile(r"(\bOutputTypeName:)[ \t]*(?:\r?\n)")
+    pattern_plugins = re.compile(r"((?:Plugins|StaticPlugins):\s+Value:\s*(?:\[\])?\s+HasValue:)\s*0")
+    for f in assets_dir.rglob("FMODStudioSettingsPlatform*.asset"):
+        try:
+            txt = f.read_text(encoding="utf-8")
+            new_txt = txt
+            if pattern_output.search(new_txt):
+                new_txt = pattern_output.sub(r"\g<1> AUTODETECT\n", new_txt)
+            if pattern_plugins.search(new_txt):
+                new_txt = pattern_plugins.sub(r"\g<1> 1", new_txt)
+            if new_txt != txt:
+                f.write_text(new_txt, encoding="utf-8")
+                patches.append(f"Sanitized FMOD platform settings in {f.name}")
+        except Exception:
+            pass
     return patches
 
 
@@ -3433,6 +3880,9 @@ namespace UAPorter.Runtime
             HealRendererShaders();
             EnforceRewiredUnityInput();
             DisableUnsupportedPostProcessing();
+            EnsureFMODPlatform();
+            HealSerializedLights();
+            HealSerializedVolumes();
         }
 
         private static void EnsureValidResolution()
@@ -3693,6 +4143,192 @@ namespace UAPorter.Runtime
             // Add null checking helpers for commonly accessed components
         }
 
+        private static void EnsureFMODPlatform()
+        {
+            try
+            {
+                Type settingsType = Type.GetType("FMODUnity.Settings, FMODUnity");
+                if (settingsType == null) return;
+
+                PropertyInfo instanceProp = settingsType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static);
+                if (instanceProp == null) return;
+
+                object settings = instanceProp.GetValue(null, null);
+                if (settings == null) return;
+
+                FieldInfo defPlatField = settingsType.GetField("DefaultPlatform", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                object defPlat = defPlatField != null ? defPlatField.GetValue(settings) : null;
+
+                MethodInfo findPlatMethod = settingsType.GetMethod("FindCurrentPlatform", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                object curPlat = findPlatMethod != null ? findPlatMethod.Invoke(settings, null) : null;
+
+                if (curPlat == null || defPlat == null)
+                {
+                    Type platType = null;
+#if UNITY_STANDALONE_LINUX
+                    platType = Type.GetType("FMODUnity.PlatformLinux, FMODUnity");
+#elif UNITY_ANDROID
+                    platType = Type.GetType("FMODUnity.PlatformAndroid, FMODUnity");
+#endif
+                    if (platType == null)
+                    {
+                        platType = Type.GetType("FMODUnity.PlatformDefault, FMODUnity");
+                    }
+
+                    if (platType != null)
+                    {
+                        ScriptableObject fallbackPlat = ScriptableObject.CreateInstance(platType);
+                        if (defPlatField != null && defPlat == null)
+                        {
+                            defPlatField.SetValue(settings, fallbackPlat);
+                        }
+
+                        FieldInfo platformsField = settingsType.GetField("Platforms", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        if (platformsField != null)
+                        {
+                            IList list = platformsField.GetValue(settings) as IList;
+                            if (list != null && !list.Contains(fallbackPlat))
+                            {
+                                list.Add(fallbackPlat);
+                            }
+                        }
+                    }
+                }
+
+                // Ensure OutputTypeName is non-empty across all platforms to prevent Enum.IsDefined ArgumentNullException
+                FieldInfo allPlatformsField = settingsType.GetField("Platforms", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                if (allPlatformsField != null)
+                {
+                    IList list = allPlatformsField.GetValue(settings) as IList;
+                    if (list != null)
+                    {
+                        foreach (object plat in list)
+                        {
+                            if (plat == null) continue;
+                            FieldInfo outProp = plat.GetType().GetField("OutputTypeName", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                            if (outProp != null)
+                            {
+                                string val = outProp.GetValue(plat) as string;
+                                if (string.IsNullOrEmpty(val))
+                                {
+                                    outProp.SetValue(plat, "AUTODETECT");
+                                }
+                            }
+
+                            // Ensure Plugins and StaticPlugins properties have HasValue = true and non-null list
+                            FieldInfo propsField = plat.GetType().GetField("Properties", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                            if (propsField != null)
+                            {
+                                object props = propsField.GetValue(plat);
+                                if (props != null)
+                                {
+                                    string[] pNames = new string[] { "Plugins", "StaticPlugins" };
+                                    for (int pi = 0; pi < pNames.Length; pi++)
+                                    {
+                                        FieldInfo pfi = props.GetType().GetField(pNames[pi], BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                                        if (pfi != null)
+                                        {
+                                            object pObj = pfi.GetValue(props);
+                                            if (pObj != null)
+                                            {
+                                                FieldInfo hv = pObj.GetType().GetField("HasValue", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                                                if (hv != null) hv.SetValue(pObj, true);
+
+                                                FieldInfo vField = pObj.GetType().GetField("Value", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                                                if (vField != null && vField.GetValue(pObj) == null)
+                                                {
+                                                    vField.SetValue(pObj, new List<string>());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception) {}
+        }
+
+        private static void HealSerializedLights()
+        {
+            try
+            {
+                foreach (MonoBehaviour mb in Resources.FindObjectsOfTypeAll<MonoBehaviour>())
+                {
+                    if (mb == null) continue;
+                    FieldInfo[] fields = mb.GetType().GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                    for (int f = 0; f < fields.Length; f++)
+                    {
+                        FieldInfo fi = fields[f];
+                        if (fi.FieldType == typeof(Light))
+                        {
+                            try
+                            {
+                                if (fi.GetValue(mb) == null)
+                                {
+                                    Light l = mb.GetComponent<Light>();
+                                    if (l == null) l = mb.GetComponentInChildren<Light>(true);
+                                    if (l == null)
+                                    {
+                                        l = mb.gameObject.AddComponent<Light>();
+                                        l.intensity = 1.0f;
+                                    }
+                                    fi.SetValue(mb, l);
+                                }
+                            }
+                            catch (Exception) {}
+                        }
+                    }
+                }
+            }
+            catch (Exception) {}
+        }
+
+        private static void HealSerializedVolumes()
+        {
+            try
+            {
+                Type volType = Type.GetType("UnityEngine.Rendering.Volume, Unity.RenderPipelines.Core.Runtime");
+                if (volType == null) volType = Type.GetType("UnityEngine.Rendering.Volume, UnityEngine.CoreModule");
+                if (volType != null)
+                {
+                    object defaultVol = null;
+                    foreach (MonoBehaviour mb in Resources.FindObjectsOfTypeAll<MonoBehaviour>())
+                    {
+                        if (mb == null) continue;
+                        FieldInfo[] fields = mb.GetType().GetFields(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+                        for (int f = 0; f < fields.Length; f++)
+                        {
+                            FieldInfo fi = fields[f];
+                            if (fi.FieldType == volType)
+                            {
+                                try
+                                {
+                                    if (fi.GetValue(mb) == null)
+                                    {
+                                        if (defaultVol == null)
+                                        {
+                                            defaultVol = UnityEngine.Object.FindObjectOfType(volType);
+                                            if (defaultVol == null)
+                                            {
+                                                GameObject go = new GameObject("UAPorter_FallbackVolume");
+                                                defaultVol = go.AddComponent(volType);
+                                            }
+                                        }
+                                        fi.SetValue(mb, defaultVol);
+                                    }
+                                }
+                                catch (Exception) {}
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception) {}
+        }
+
         private static void DisableUnsupportedPostProcessing()
         {
             foreach (MonoBehaviour component in Resources.FindObjectsOfTypeAll<MonoBehaviour>())
@@ -3906,6 +4542,23 @@ def fix_common_cs_syntax_errors(project_path: Path) -> list[str]:
                     line = f"{body}{')' * missing}{brace}{newline}"
             repaired_lines.append(line)
         content = "".join(repaired_lines)
+
+        # Guard unguarded direct property dereferences on unassigned serialized fields
+        content = re.sub(
+            r'(\b(\w+)\.profile\.(?:TryGet|Get)<[^>]+>\([^)]*\);)',
+            r'if (\2 != null && \2.profile != null) \1',
+            content,
+        )
+        content = re.sub(
+            r'(\b(_\w*Material|material|mat)\.(?:SetFloat|SetInt|SetColor|SetTexture)\([^)]*\);)',
+            r'if (\2 != null) \1',
+            content,
+        )
+        content = re.sub(r'(\b(_cg\w*|\w*CanvasGroup)\.alpha\s*=)', r'if (\2 != null) \1', content)
+        content = re.sub(r'(\b(\w+)\.gameObject\.SetActive\([^)]*\);)', r'if (\2 != null && \2.gameObject != null) \1', content)
+        content = re.sub(r'(\b(\w+CustomPassGO)\.SetActive\([^)]*\);)', r'if (\2 != null) \1', content)
+        content = re.sub(r'(\b(_bloom|_vignette|_fog|_dof|_motionBlur)\.\w+\.value\s*=)', r'if (\2 != null) \1', content)
+        content = re.sub(r'(\b(_bloom|_vignette|_fog|_dof|_motionBlur)\.\w+\.overrideState\s*=)', r'if (\2 != null) \1', content)
 
         if content != original_content:
             script_file.write_text(content, encoding="utf-8")

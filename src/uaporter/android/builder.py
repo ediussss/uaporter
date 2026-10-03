@@ -250,6 +250,28 @@ def _self_heal_compile_errors(log_file_path: Path, project_path: Path, original_
         from .project_patcher import sanitize_tmp_font_assets_and_packages
         remedies.extend(sanitize_tmp_font_assets_and_packages(project_path))
 
+    # 6. Ambiguous calls or duplicate package definitions (CS0121, CS0101, CS0118, CS0433)
+    if any(err in log for err in ("error CS0121", "error CS0101", "error CS0118", "error CS0433")):
+        from .project_patcher import clean_duplicate_package_assemblies
+        remedies.extend(clean_duplicate_package_assemblies(project_path))
+
+    # 7. Native Alembic abci P/Invoke missing -> add official package
+    if "abci" in log or "DllNotFoundException: abci" in log:
+        manifest_file = project_path / "Packages" / "manifest.json"
+        if manifest_file.is_file():
+            try:
+                import json
+                data = json.loads(manifest_file.read_text(encoding="utf-8"))
+                deps = data.get("dependencies", {})
+                if "com.unity.formats.alembic" not in deps:
+                    deps["com.unity.formats.alembic"] = "2.4.7"
+                    manifest_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                    remedies.append("Added com.unity.formats.alembic package for native Linux abci support")
+                from .project_patcher import clean_duplicate_package_assemblies
+                remedies.extend(clean_duplicate_package_assemblies(project_path))
+            except Exception:
+                pass
+
     return remedies
 
 
@@ -320,10 +342,12 @@ def run_headless_build(
     # patch phase. Sanitize resolved SRP sources immediately before Unity
     # starts compiling assemblies.
     from .project_patcher import (
+        clean_duplicate_package_assemblies,
         repair_tuple_collection_calls,
         sanitize_render_pipeline_package_apis,
         strip_generated_decompiled_artifacts,
     )
+    clean_duplicate_package_assemblies(project_path)
     sanitize_render_pipeline_package_apis(project_path, unity_version)
     strip_generated_decompiled_artifacts(project_path)
     repair_tuple_collection_calls(project_path)
@@ -385,13 +409,32 @@ def run_headless_linux_build(
 
     unity_version = _get_project_unity_version(project_path)
     from .project_patcher import (
+        clean_duplicate_package_assemblies,
         repair_tuple_collection_calls,
         sanitize_render_pipeline_package_apis,
         strip_generated_decompiled_artifacts,
     )
+    clean_duplicate_package_assemblies(project_path)
     sanitize_render_pipeline_package_apis(project_path, unity_version)
     strip_generated_decompiled_artifacts(project_path)
     repair_tuple_collection_calls(project_path)
+
+    # Collect plugin names from original game and project
+    from ..desktop.stubs.stub_manager import StubManager
+    stub_mgr = StubManager(output_bin_path.parent)
+    detected_plugins: list[str] = []
+    if original_data_dir:
+        for p in original_data_dir.rglob("*.dll"):
+            detected_plugins.append(p.name)
+    for p in (project_path / "Assets").rglob("*.dll"):
+        detected_plugins.append(p.name)
+
+    # Pre-deploy Linux stubs into Assets/Plugins/x86_64
+    proj_plugins_64 = project_path / "Assets" / "Plugins" / "x86_64"
+    pre_actions = stub_mgr.deploy_linux_stubs(proj_plugins_64, detected_plugins)
+    for act in pre_actions:
+        console.print(f"[cyan][UAPorter][/cyan] {act} (project Assets/Plugins/x86_64)")
+
     cmd = [
         str(unity_editor_path),
         "-batchmode",
@@ -417,6 +460,14 @@ def run_headless_linux_build(
         cmd, project_path, output_bin_path, log_file_path,
         "Linux", "Compiling Linux Standalone", original_data_dir,
     )
+
+    # Post-deploy Linux stubs into build output Data/Plugins/
+    game_data_dir = output_bin_path.parent / f"{output_bin_path.stem}_Data"
+    if game_data_dir.is_dir():
+        post_actions_64 = stub_mgr.deploy_linux_stubs(game_data_dir / "Plugins" / "x86_64", detected_plugins)
+        post_actions_root = stub_mgr.deploy_linux_stubs(game_data_dir / "Plugins", detected_plugins)
+        for act in set(post_actions_64 + post_actions_root):
+            console.print(f"[cyan][UAPorter][/cyan] {act} (build output Plugins/)")
 
     console.print(f"[bold green]Linux Standalone built successfully at: {output_bin_path}[/bold green]")
     return output_bin_path

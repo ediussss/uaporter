@@ -977,7 +977,7 @@ Material:
         m_Texture: {fileID: 10300, guid: 0000000000000000f000000000000000, type: 2}
 """, encoding="utf-8")
 
-    # Add a .asset file (ScriptableObject) with NativeFormatImporter to verify type: 2 preservation
+    # Add a .asset file (ScriptableObject) to verify universal normalization to type: 3
     data_guid = "99999999999999999999999999999999"
     (proj / "Assets" / "Data.asset").write_text("dummy", encoding="utf-8")
     (proj / "Assets" / "Data.asset.meta").write_text(f"guid: {data_guid}\nNativeFormatImporter:\n", encoding="utf-8")
@@ -985,7 +985,7 @@ Material:
     scene_file.write_text(f"_data: {{fileID: 11400000, guid: {data_guid}, type: 2}}\n", encoding="utf-8")
 
     modified = normalize_asset_reference_types(proj)
-    assert modified == 2
+    assert modified == 3
 
     # Check that project GUIDs became type: 3
     anim_text = anim_file.read_text(encoding="utf-8")
@@ -997,8 +997,8 @@ Material:
     assert "guid: 1234567890abcdef1234567890abcdef, type: 3" in mat_text
     assert "guid: 0000000000000000f000000000000000, type: 2" in mat_text
 
-    # Check that ScriptableObject .asset retained type: 2
-    assert f"guid: {data_guid}, type: 2" in scene_file.read_text(encoding="utf-8")
+    # Check that project .asset was normalized to type: 3
+    assert f"guid: {data_guid}, type: 3" in scene_file.read_text(encoding="utf-8")
 
 
 def test_sanitize_render_pipeline_settings(tmp_path: Path):

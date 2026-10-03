@@ -50,7 +50,9 @@ namespace UAPorter.Editor
             PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel24; // Android 7.0+
             
             TMPFontSanitizer.SanitizeFonts();
+            SanitizeFMODSettings();
             string[] scenePaths = ResolveBuildScenes();
+            SanitizeMissingComponentReferences(scenePaths);
 
             BuildPlayerOptions buildOptions = new BuildPlayerOptions
             {
@@ -108,7 +110,9 @@ namespace UAPorter.Editor
             UnityEngine.Debug.Log(string.Format("[UAPorter] Starting Headless Linux Standalone Build -> {0}", outputPath));
 
             TMPFontSanitizer.SanitizeFonts();
+            SanitizeFMODSettings();
             string[] scenePaths = ResolveBuildScenes();
+            SanitizeMissingComponentReferences(scenePaths);
 
             BuildPlayerOptions buildOptions = new BuildPlayerOptions
             {
@@ -236,6 +240,229 @@ namespace UAPorter.Editor
                 }
             }
             return 1000;
+        }
+
+        private static void SanitizeMissingComponentReferences(string[] scenePaths)
+        {
+            if (scenePaths == null || scenePaths.Length == 0) return;
+            try
+            {
+                for (int i = 0; i < scenePaths.Length; i++)
+                {
+                    string scenePath = scenePaths[i];
+                    if (string.IsNullOrEmpty(scenePath) || !File.Exists(scenePath)) continue;
+
+#if UNITY_5_3_OR_NEWER
+                    UnityEditor.SceneManagement.EditorSceneManager.OpenScene(
+                        scenePath,
+                        UnityEditor.SceneManagement.OpenSceneMode.Single
+                    );
+
+                    bool sceneModified = false;
+                    GameObject[] rootObjects = UnityEngine.SceneManagement.SceneManager.GetActiveScene().GetRootGameObjects();
+
+                    for (int r = 0; r < rootObjects.Length; r++)
+                    {
+                        GameObject root = rootObjects[r];
+                        if (root == null) continue;
+
+                        // 1. Ensure any GameObject with HDAdditionalLightData has a valid Light component
+                        Component[] allComponents = root.GetComponentsInChildren<Component>(true);
+                        for (int c = 0; c < allComponents.Length; c++)
+                        {
+                            Component comp = allComponents[c];
+                            if (comp == null) continue;
+                            string compName = comp.GetType().Name;
+                            if (compName == "HDAdditionalLightData" || compName == "UniversalAdditionalLightData")
+                            {
+                                GameObject go = comp.gameObject;
+                                if (go.GetComponent<Light>() == null)
+                                {
+                                    Light l = go.AddComponent<Light>();
+                                    l.type = LightType.Point;
+                                    l.intensity = 1.0f;
+                                    sceneModified = true;
+                                }
+                            }
+                        }
+
+                        // 2. Resolve missing/null serialized Light references on MonoBehaviours
+                        MonoBehaviour[] behaviours = root.GetComponentsInChildren<MonoBehaviour>(true);
+                        for (int b = 0; b < behaviours.Length; b++)
+                        {
+                            MonoBehaviour mb = behaviours[b];
+                            if (mb == null) continue;
+
+                            SerializedObject so = new SerializedObject(mb);
+                            SerializedProperty prop = so.GetIterator();
+                            bool objModified = false;
+
+                            while (prop.NextVisible(true))
+                            {
+                                if (prop.propertyType == SerializedPropertyType.ObjectReference && prop.objectReferenceValue == null)
+                                {
+                                    string propName = prop.name.ToLower();
+                                    string propType = prop.type;
+                                    if (propType.IndexOf("Light", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                        propName.IndexOf("light", StringComparison.OrdinalIgnoreCase) >= 0)
+                                    {
+                                        Light l = mb.GetComponent<Light>();
+                                        if (l == null)
+                                        {
+                                            l = mb.GetComponentInChildren<Light>(true);
+                                        }
+                                        if (l == null)
+                                        {
+                                            l = mb.gameObject.AddComponent<Light>();
+                                            l.intensity = 1.0f;
+                                        }
+                                        prop.objectReferenceValue = l;
+                                        objModified = true;
+                                    }
+                                }
+                            }
+
+                            if (objModified)
+                            {
+                                so.ApplyModifiedPropertiesWithoutUndo();
+                                sceneModified = true;
+                            }
+                        }
+                    }
+
+                    if (sceneModified)
+                    {
+                        UnityEditor.SceneManagement.EditorSceneManager.SaveScene(
+                            UnityEngine.SceneManagement.SceneManager.GetActiveScene()
+                        );
+                        UnityEngine.Debug.Log(string.Format("[UAPorter] Healed missing component references in scene: {0}", scenePath));
+                    }
+#endif
+                }
+            }
+            catch (Exception ex)
+            {
+                UnityEngine.Debug.LogWarning(string.Format("[UAPorter] Scene reference healing warning: {0}", ex.Message));
+            }
+        }
+
+        private static void SanitizeFMODSettings()
+        {
+            try
+            {
+                UnityEngine.Object settings = Resources.Load("FMODStudioSettings");
+                if (settings == null) return;
+
+                SerializedObject so = new SerializedObject(settings);
+                SerializedProperty hasPlatProp = so.FindProperty("HasPlatforms");
+                if (hasPlatProp != null) hasPlatProp.boolValue = true;
+
+                SerializedProperty platProp = so.FindProperty("Platforms");
+                SerializedProperty defPlatProp = so.FindProperty("DefaultPlatform");
+                SerializedProperty piePlatProp = so.FindProperty("PlayInEditorPlatform");
+
+                string[] platAssets = AssetDatabase.FindAssets("t:FMODUnity.Platform");
+                if (platAssets == null || platAssets.Length == 0)
+                {
+                    platAssets = AssetDatabase.FindAssets("FMODStudioSettingsPlatform");
+                }
+
+                if (platAssets != null && platAssets.Length > 0)
+                {
+                    bool needsRepopulate = (platProp != null && platProp.arraySize == 0);
+                    if (platProp != null && !needsRepopulate)
+                    {
+                        for (int i = 0; i < platProp.arraySize; i++)
+                        {
+                            if (platProp.GetArrayElementAtIndex(i).objectReferenceValue == null)
+                            {
+                                needsRepopulate = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (needsRepopulate && platProp != null)
+                    {
+                        platProp.ClearArray();
+                        for (int i = 0; i < platAssets.Length; i++)
+                        {
+                            string p = AssetDatabase.GUIDToAssetPath(platAssets[i]);
+                            UnityEngine.Object obj = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(p);
+                            if (obj != null)
+                            {
+                                int idx = platProp.arraySize;
+                                platProp.InsertArrayElementAtIndex(idx);
+                                platProp.GetArrayElementAtIndex(idx).objectReferenceValue = obj;
+                            }
+                        }
+                    }
+
+                    for (int i = 0; i < platAssets.Length; i++)
+                    {
+                        string p = AssetDatabase.GUIDToAssetPath(platAssets[i]);
+                        UnityEngine.Object obj = AssetDatabase.LoadAssetAtPath<UnityEngine.Object>(p);
+                        if (obj != null)
+                        {
+                            SerializedObject platSO = new SerializedObject(obj);
+                            SerializedProperty outTypeProp = platSO.FindProperty("OutputTypeName");
+                            if (outTypeProp != null && string.IsNullOrEmpty(outTypeProp.stringValue))
+                            {
+                                outTypeProp.stringValue = "AUTODETECT";
+                                platSO.ApplyModifiedPropertiesWithoutUndo();
+                                EditorUtility.SetDirty(obj);
+                            }
+
+                            SerializedProperty staticPlatProp = platSO.FindProperty("StaticPlugins.HasValue");
+                            if (staticPlatProp != null && !staticPlatProp.boolValue)
+                            {
+                                staticPlatProp.boolValue = true;
+                                platSO.ApplyModifiedPropertiesWithoutUndo();
+                                EditorUtility.SetDirty(obj);
+                            }
+                            SerializedProperty dynamicPlatProp = platSO.FindProperty("Plugins.HasValue");
+                            if (dynamicPlatProp != null && !dynamicPlatProp.boolValue)
+                            {
+                                dynamicPlatProp.boolValue = true;
+                                platSO.ApplyModifiedPropertiesWithoutUndo();
+                                EditorUtility.SetDirty(obj);
+                            }
+
+                            string typeName = obj.GetType().Name;
+                            if (typeName == "PlatformDefault" && defPlatProp != null && defPlatProp.objectReferenceValue == null)
+                            {
+                                defPlatProp.objectReferenceValue = obj;
+                            }
+                            else if (typeName == "PlatformPlayInEditor" && piePlatProp != null && piePlatProp.objectReferenceValue == null)
+                            {
+                                piePlatProp.objectReferenceValue = obj;
+                            }
+                        }
+                    }
+
+                    if (defPlatProp != null && defPlatProp.objectReferenceValue == null && platProp != null && platProp.arraySize > 0)
+                    {
+                        for (int i = 0; i < platProp.arraySize; i++)
+                        {
+                            UnityEngine.Object cand = platProp.GetArrayElementAtIndex(i).objectReferenceValue;
+                            if (cand != null)
+                            {
+                                defPlatProp.objectReferenceValue = cand;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                so.ApplyModifiedPropertiesWithoutUndo();
+                EditorUtility.SetDirty(settings);
+                AssetDatabase.SaveAssets();
+                UnityEngine.Debug.Log("[UAPorter] SanitizeFMODSettings completed successfully.");
+            }
+            catch (Exception ex)
+            {
+                UnityEngine.Debug.LogWarning("[UAPorter] SanitizeFMODSettings warning: " + ex.Message);
+            }
         }
     }
 
