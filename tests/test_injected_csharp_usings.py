@@ -9,7 +9,11 @@ import re
 from pathlib import Path
 
 from uaporter.android.injector import inject_android_assets
-from uaporter.android.project_patcher import inject_runtime_compatibility_shims
+from uaporter.android.project_patcher import (
+    enhance_build_reliability,
+    inject_runtime_compatibility_shims,
+    unify_unity_defines_and_api_level,
+)
 
 # Unqualified type token -> namespace that must be imported to use it.
 REQUIRED_NAMESPACES = {
@@ -58,6 +62,8 @@ def test_all_injected_csharp_resolves_bcl_types(tmp_path: Path):
     (proj / "ProjectSettings").mkdir()
 
     inject_runtime_compatibility_shims(proj)
+    enhance_build_reliability(proj)
+    unify_unity_defines_and_api_level(proj)
     inject_android_assets(proj, is_android=False)
     inject_android_assets(proj, is_android=True)
 

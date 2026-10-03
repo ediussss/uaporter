@@ -351,6 +351,22 @@ def run_headless_build(
     sanitize_render_pipeline_package_apis(project_path, unity_version)
     strip_generated_decompiled_artifacts(project_path)
     repair_tuple_collection_calls(project_path)
+
+    # Pre-flight verify that injected C# scripts compile offline against engine assemblies
+    try:
+        from ..toolchain.csharp_compiler import UnityCSharpCompiler
+        _preflight_compiler = UnityCSharpCompiler.from_editor_path(unity_editor_path)
+        if _preflight_compiler:
+            _rt_res, _ed_res = _preflight_compiler.compile_project_injected_scripts(project_path, is_android=True)
+            if not _rt_res.success:
+                raise UnityBuildError(f"Injected runtime C# script failed compilation:\n{_rt_res.summary()}")
+            if _ed_res and not _ed_res.success:
+                raise UnityBuildError(f"Injected editor C# script failed compilation:\n{_ed_res.summary()}")
+    except UnityBuildError:
+        raise
+    except Exception:
+        pass
+
     cmd = [
         str(unity_editor_path),
         "-batchmode",
@@ -418,6 +434,21 @@ def run_headless_linux_build(
     sanitize_render_pipeline_package_apis(project_path, unity_version)
     strip_generated_decompiled_artifacts(project_path)
     repair_tuple_collection_calls(project_path)
+
+    # Pre-flight verify that injected C# scripts compile offline against engine assemblies
+    try:
+        from ..toolchain.csharp_compiler import UnityCSharpCompiler
+        _preflight_compiler = UnityCSharpCompiler.from_editor_path(unity_editor_path)
+        if _preflight_compiler:
+            _rt_res, _ed_res = _preflight_compiler.compile_project_injected_scripts(project_path, is_android=False)
+            if not _rt_res.success:
+                raise UnityBuildError(f"Injected runtime C# script failed compilation:\n{_rt_res.summary()}")
+            if _ed_res and not _ed_res.success:
+                raise UnityBuildError(f"Injected editor C# script failed compilation:\n{_ed_res.summary()}")
+    except UnityBuildError:
+        raise
+    except Exception:
+        pass
 
     # Collect plugin names from original game and project
     from ..desktop.stubs.stub_manager import StubManager
