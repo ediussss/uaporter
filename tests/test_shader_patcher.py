@@ -1399,3 +1399,39 @@ def test_unity6_packages_use_bundled_textmeshpro():
 
     pkgs = get_essential_packages_for_unity(UnityVersion(6000, 0, 58, "f2"))
     assert pkgs == {"com.unity.ugui": "2.0.0"}
+
+
+def test_repair_tuple_collection_calls(tmp_path: Path):
+    """Add(a, b) on List<(A, B)> is wrapped; Dictionary.Add(k, v) is untouched."""
+    from uaporter.android.project_patcher import repair_tuple_collection_calls
+
+    scripts = tmp_path / "Assets" / "Scripts"
+    scripts.mkdir(parents=True)
+    script = scripts / "SoundManager.cs"
+    script.write_text(
+        "using System.Collections.Generic;\n"
+        "public class SoundManager {\n"
+        "\tprivate List<(EventInstance, EventReference)> _eventInstances;\n"
+        "\tprivate Dictionary<string, int> _map = new Dictionary<string, int>();\n"
+        "\tvoid A(EventInstance i, EventReference r) {\n"
+        "\t\t_eventInstances = new List<(EventInstance, EventReference)>();\n"
+        "\t\t_eventInstances.Add(i, r);\n"
+        "\t\t_eventInstances.Add(Make(1, 2), r);\n"
+        "\t\t_eventInstances.Add((i, r));\n"
+        "\t\t_map.Add(\"a\", 1);\n"
+        "\t\tvar local = new List<(int, int)>();\n"
+        "\t\tlocal.Add(1, 2);\n"
+        "\t}\n}\n",
+        encoding="utf-8",
+    )
+
+    patches = repair_tuple_collection_calls(tmp_path)
+    result = script.read_text(encoding="utf-8")
+
+    assert patches
+    assert "_eventInstances.Add((i, r));" in result
+    assert "_eventInstances.Add((Make(1, 2), r));" in result
+    assert "_eventInstances.Add(((i, r)));" not in result
+    assert '_map.Add("a", 1);' in result
+    assert "local.Add((1, 2));" in result
+    assert repair_tuple_collection_calls(tmp_path) == []

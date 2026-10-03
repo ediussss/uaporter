@@ -205,7 +205,7 @@ def _self_heal_compile_errors(log_file_path: Path, project_path: Path, original_
     """Apply generic remedies for compiler errors found in a failed Unity build log."""
     import re
     import shutil
-    from .project_patcher import strip_generated_decompiled_artifacts
+    from .project_patcher import repair_tuple_collection_calls, strip_generated_decompiled_artifacts
 
     if not log_file_path.is_file():
         return []
@@ -216,7 +216,11 @@ def _self_heal_compile_errors(log_file_path: Path, project_path: Path, original_
     if "Unity.SourceGenerators" in log or "error CS8335" in log:
         remedies.extend(strip_generated_decompiled_artifacts(project_path))
 
-    # 2. Missing namespaces/types -> restore the assembly that defines them.
+    # 2. Decompiler emitted Add(a, b) on collections of tuples -> wrap the tuple.
+    if "error CS1501" in log:
+        remedies.extend(repair_tuple_collection_calls(project_path))
+
+    # 3. Missing namespaces/types -> restore the assembly that defines them.
     managed_dir = original_data_dir / "Managed" if original_data_dir else None
     if managed_dir and managed_dir.is_dir():
         missing: list[str] = []
@@ -305,9 +309,14 @@ def run_headless_build(
     # Package resolution may recreate Library/PackageCache after the project
     # patch phase. Sanitize resolved SRP sources immediately before Unity
     # starts compiling assemblies.
-    from .project_patcher import sanitize_render_pipeline_package_apis, strip_generated_decompiled_artifacts
+    from .project_patcher import (
+        repair_tuple_collection_calls,
+        sanitize_render_pipeline_package_apis,
+        strip_generated_decompiled_artifacts,
+    )
     sanitize_render_pipeline_package_apis(project_path, unity_version)
     strip_generated_decompiled_artifacts(project_path)
+    repair_tuple_collection_calls(project_path)
     cmd = [
         str(unity_editor_path),
         "-batchmode",
@@ -365,9 +374,14 @@ def run_headless_linux_build(
     UnityManager.patch_bee_backend(unity_editor_path)
 
     unity_version = _get_project_unity_version(project_path)
-    from .project_patcher import sanitize_render_pipeline_package_apis, strip_generated_decompiled_artifacts
+    from .project_patcher import (
+        repair_tuple_collection_calls,
+        sanitize_render_pipeline_package_apis,
+        strip_generated_decompiled_artifacts,
+    )
     sanitize_render_pipeline_package_apis(project_path, unity_version)
     strip_generated_decompiled_artifacts(project_path)
+    repair_tuple_collection_calls(project_path)
     cmd = [
         str(unity_editor_path),
         "-batchmode",

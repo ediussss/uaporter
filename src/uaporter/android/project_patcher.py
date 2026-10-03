@@ -400,6 +400,9 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
     # 10.4. Remove decompiled compiler/Unity-generated types the editor regenerates
     patches.extend(strip_generated_decompiled_artifacts(project_path))
 
+    # 10.45. Repair decompiler tuple-collection calls (CS1501)
+    patches.extend(repair_tuple_collection_calls(project_path))
+
     # 10.5. Fix common C# syntax errors
     syntax_patches = fix_common_cs_syntax_errors(project_path)
     patches.extend(syntax_patches)
@@ -1962,6 +1965,110 @@ def patch_input_systems(project_path: Path) -> list[str]:
                     patches.append("Enabled dual input support (activeInputHandler: 2 - Both) for Input System package")
         except Exception:
             pass
+
+    return patches
+
+
+_TUPLE_COLLECTIONS = r"(?:List|HashSet|Queue|Stack|LinkedList|IList|ICollection|IEnumerable)"
+_TUPLE_ADD_METHODS = ("Add", "Enqueue", "Push", "AddLast", "AddFirst", "Remove", "Contains")
+
+
+def _split_top_level_args(arg_text: str) -> list[str]:
+    """Split a call's argument text on commas that are not nested in brackets/strings."""
+    args: list[str] = []
+    depth = 0
+    current: list[str] = []
+    in_str: str | None = None
+    prev = ""
+    for ch in arg_text:
+        if in_str:
+            current.append(ch)
+            if ch == in_str and prev != "\\":
+                in_str = None
+        elif ch in "\"'":
+            in_str = ch
+            current.append(ch)
+        elif ch in "([{":
+            depth += 1
+            current.append(ch)
+        elif ch in ")]}":
+            depth -= 1
+            current.append(ch)
+        elif ch == "," and depth == 0:
+            args.append("".join(current).strip())
+            current = []
+        else:
+            current.append(ch)
+        prev = ch
+    if current or args:
+        args.append("".join(current).strip())
+    return args
+
+
+def repair_tuple_collection_calls(project_path: Path) -> list[str]:
+    """Rewrite ``list.Add(a, b)`` to ``list.Add((a, b))`` for collections of tuples.
+
+    ILSpy-style decompilers can emit the multi-argument form for ``List<(T1, T2)>``,
+    which fails with CS1501 ("No overload for method 'Add' takes 2 arguments").
+    Only variables declared with a tuple element type are rewritten, so legitimate
+    two-argument calls such as ``Dictionary.Add(key, value)`` are never changed.
+    """
+    import re
+    patches: list[str] = []
+    assets_dir = project_path / "Assets"
+    if not assets_dir.is_dir():
+        return patches
+
+    decl_res = (
+        re.compile(_TUPLE_COLLECTIONS + r"<\([^;=\n]*?\)>\s+(\w+)\s*[;=,)]"),
+        re.compile(r"\b(\w+)\s*=\s*new\s+" + _TUPLE_COLLECTIONS + r"<\("),
+    )
+
+    for cs_file in assets_dir.rglob("*.cs"):
+        try:
+            text = cs_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "<(" not in text:
+            continue
+        names: set[str] = set()
+        for rx in decl_res:
+            names.update(m.group(1) for m in rx.finditer(text))
+        if not names:
+            continue
+
+        call_res = re.compile(
+            r"\b(" + "|".join(re.escape(n) for n in sorted(names)) + r")\s*\.\s*("
+            + "|".join(_TUPLE_ADD_METHODS) + r")\s*\("
+        )
+        out: list[str] = []
+        pos = 0
+        changed = 0
+        for m in call_res.finditer(text):
+            if m.start() < pos:
+                continue
+            start = m.end()
+            depth, i = 1, start
+            while i < len(text) and depth:
+                if text[i] == "(":
+                    depth += 1
+                elif text[i] == ")":
+                    depth -= 1
+                i += 1
+            if depth:
+                continue
+            inner = text[start:i - 1]
+            args = _split_top_level_args(inner)
+            if len(args) >= 2:
+                out.append(text[pos:start])
+                out.append("(" + inner + ")")
+                out.append(")")
+                pos = i
+                changed += 1
+        if changed:
+            out.append(text[pos:])
+            cs_file.write_text("".join(out), encoding="utf-8")
+            patches.append(f"Wrapped tuple arguments in {changed} collection call(s) in {cs_file.name}")
 
     return patches
 
