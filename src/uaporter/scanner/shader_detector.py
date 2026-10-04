@@ -43,23 +43,33 @@ def detect_shader_platforms(data_dir: Path | None) -> set[int]:
 
     platforms: set[int] = set()
 
-    # Prioritize sharedassets0, resources, sharedassets1 where shaders reside
+    # Prioritize sharedassets0, resources, sharedassets1 where shaders reside,
+    # as well as data.unity3d archives when game assets are packaged.
     asset_files = sorted(
         data_dir.glob("*.assets"),
         key=lambda p: (0 if "sharedassets0" in p.name else (1 if "resources" in p.name else 2))
     )
 
-    for asset_file in asset_files[:5]:
+    files_to_check: list[Path] = []
+    archive_file = data_dir / "data.unity3d"
+    if archive_file.is_file():
+        files_to_check.append(archive_file)
+    files_to_check.extend(asset_files[:5])
+
+    for asset_file in files_to_check:
         try:
             env = UnityPy.load(str(asset_file))
             for obj in env.objects:
                 if obj.type.name in ["Shader", "ComputeShader"]:
                     tree = obj.read_typetree()
-                    obj_platforms = tree.get("platforms", [])
-                    if isinstance(obj_platforms, list):
-                        platforms.update(obj_platforms)
-                    if platforms:
-                        return platforms
+                    if isinstance(tree, dict):
+                        obj_platforms = tree.get("platforms", [])
+                        if isinstance(obj_platforms, list):
+                            platforms.update(obj_platforms)
+                            if platforms & LINUX_SUPPORTED_SHADER_PLATFORMS:
+                                return platforms
+            if platforms:
+                return platforms
         except Exception:
             continue
 

@@ -53,3 +53,95 @@ def test_ensure_unity_editor_uninstall_and_abort():
         with pytest.raises(click.Abort):
             ensure_unity_editor(UnityVersion(2019, 3, 0, "f6"), "test")
         mock_uninstall.assert_called_once_with("2019.2.6f1")
+
+
+def test_port_linux_gating_empty_shaders_does_not_swap(tmp_path: Path):
+    from click.testing import CliRunner
+    from uaporter.cli import main
+    from uaporter.core.models import ScanReport, Backend, UnityVersion
+
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+
+    fake_report = ScanReport(
+        game_path=game_dir,
+        game_name="Game",
+        data_dir=game_dir / "Game_Data",
+        executable_path=game_dir / "Game.exe",
+        unity_version=UnityVersion(2021, 3, 8, "f1"),
+        backend=Backend.MONO,
+        shader_platforms=set(),  # empty
+    )
+
+    runner = CliRunner()
+    with patch("uaporter.cli.scan_game_directory", return_value=fake_report), \
+         patch("uaporter.cli._confirm_existing_build_replacement", return_value=False), \
+         patch("uaporter.cli.swap_to_linux") as mock_swap, \
+         patch("uaporter.cli.ensure_unity_editor", return_value=Path("/bin/unity")), \
+         patch("uaporter.toolchain.license_manager.UnityLicenseManager.ensure_valid_license", return_value=True), \
+         patch("uaporter.android.decompiler.decompile_game", return_value=tmp_path / "proj"), \
+         patch("uaporter.android.builder.run_headless_linux_build") as mock_build:
+
+        result = runner.invoke(main, ["port", str(game_dir), "--target", "linux"])
+        assert mock_swap.call_count == 0
+        assert mock_build.call_count == 1
+
+
+def test_port_linux_gating_native_shaders_attempts_swap(tmp_path: Path):
+    from click.testing import CliRunner
+    from uaporter.cli import main
+    from uaporter.core.models import ScanReport, Backend, UnityVersion
+
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+
+    fake_report = ScanReport(
+        game_path=game_dir,
+        game_name="Game",
+        data_dir=game_dir / "Game_Data",
+        executable_path=game_dir / "Game.exe",
+        unity_version=UnityVersion(2021, 3, 8, "f1"),
+        backend=Backend.MONO,
+        shader_platforms={15},  # OpenGL Core
+    )
+
+    runner = CliRunner()
+    with patch("uaporter.cli.scan_game_directory", return_value=fake_report), \
+         patch("uaporter.cli._confirm_existing_build_replacement", return_value=False), \
+         patch("uaporter.cli.swap_to_linux", return_value=tmp_path / "out") as mock_swap:
+
+        result = runner.invoke(main, ["port", str(game_dir), "--target", "linux"])
+        assert mock_swap.call_count == 1
+
+
+def test_port_linux_force_decompile_bypasses_swap(tmp_path: Path):
+    from click.testing import CliRunner
+    from uaporter.cli import main
+    from uaporter.core.models import ScanReport, Backend, UnityVersion
+
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+
+    fake_report = ScanReport(
+        game_path=game_dir,
+        game_name="Game",
+        data_dir=game_dir / "Game_Data",
+        executable_path=game_dir / "Game.exe",
+        unity_version=UnityVersion(2021, 3, 8, "f1"),
+        backend=Backend.MONO,
+        shader_platforms={15},  # OpenGL Core
+    )
+
+    runner = CliRunner()
+    with patch("uaporter.cli.scan_game_directory", return_value=fake_report), \
+         patch("uaporter.cli._confirm_existing_build_replacement", return_value=False), \
+         patch("uaporter.cli.swap_to_linux") as mock_swap, \
+         patch("uaporter.cli.ensure_unity_editor", return_value=Path("/bin/unity")), \
+         patch("uaporter.toolchain.license_manager.UnityLicenseManager.ensure_valid_license", return_value=True), \
+         patch("uaporter.android.decompiler.decompile_game", return_value=tmp_path / "proj"), \
+         patch("uaporter.android.builder.run_headless_linux_build") as mock_build:
+
+        result = runner.invoke(main, ["port", str(game_dir), "--target", "linux", "--force-decompile"])
+        assert mock_swap.call_count == 0
+        assert mock_build.call_count == 1
+

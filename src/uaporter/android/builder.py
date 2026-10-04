@@ -454,6 +454,29 @@ def run_headless_build(
     return output_apk_path
 
 
+def _purge_stale_data_unity3d(output_dir: Path, game_data_dir: Path) -> None:
+    """Purge any stale data.unity3d archive in the target _Data directory or output root so it never shadows compiled Linux assets."""
+    archives_to_check: list[Path] = [
+        game_data_dir / "data.unity3d",
+        output_dir / "data.unity3d",
+    ]
+    if output_dir.is_dir():
+        for d in output_dir.glob("*_Data"):
+            if d.is_dir():
+                archives_to_check.append(d / "data.unity3d")
+
+    seen: set[Path] = set()
+    for arch in archives_to_check:
+        if arch not in seen:
+            seen.add(arch)
+            if arch.is_file() or arch.is_symlink():
+                try:
+                    arch.unlink(missing_ok=True)
+                    console.print(f"[cyan][UAPorter][/cyan] Purged stale data.unity3d from {arch.parent.name}.")
+                except OSError:
+                    pass
+
+
 def run_headless_linux_build(
     unity_editor_path: Path,
     project_path: Path,
@@ -523,6 +546,11 @@ def run_headless_linux_build(
     for act in pre_actions:
         console.print(f"[cyan][UAPorter][/cyan] {act} (project Assets/Plugins/x86_64)")
 
+    game_data_dir = output_bin_path.parent / f"{output_bin_path.stem}_Data"
+
+    # Pre-build: purge any stale data.unity3d so it cannot shadow compiled assets
+    _purge_stale_data_unity3d(output_bin_path.parent, game_data_dir)
+
     cmd = [
         str(unity_editor_path),
         "-batchmode",
@@ -549,8 +577,10 @@ def run_headless_linux_build(
         "Linux", "Compiling Linux Standalone", original_data_dir,
     )
 
+    # Post-build: ensure no stale data.unity3d was left behind or copied
+    _purge_stale_data_unity3d(output_bin_path.parent, game_data_dir)
+
     # Post-deploy Linux stubs into build output Data/Plugins/
-    game_data_dir = output_bin_path.parent / f"{output_bin_path.stem}_Data"
     if game_data_dir.is_dir():
         post_actions_64 = stub_mgr.deploy_linux_stubs(game_data_dir / "Plugins" / "x86_64", detected_plugins)
         post_actions_root = stub_mgr.deploy_linux_stubs(game_data_dir / "Plugins", detected_plugins)

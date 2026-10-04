@@ -167,3 +167,72 @@ def test_game_maker_build_is_reported_as_unsupported(tmp_path: Path):
 
     assert not report.is_linux_supported
     assert any("GameMaker" in issue for issue in report.blocking_issues)
+
+
+def test_detect_shader_platforms_from_data_unity3d(tmp_path: Path):
+    from unittest.mock import MagicMock, patch
+    from uaporter.scanner.shader_detector import detect_shader_platforms
+
+    data_dir = tmp_path / "Game_Data"
+    data_dir.mkdir()
+    archive = data_dir / "data.unity3d"
+    archive.touch()
+
+    mock_shader = MagicMock()
+    mock_shader.type.name = "Shader"
+    mock_shader.read_typetree.return_value = {"platforms": [4]}
+
+    mock_env = MagicMock()
+    mock_env.objects = [mock_shader]
+
+    with patch("UnityPy.load", return_value=mock_env) as mock_load:
+        platforms = detect_shader_platforms(data_dir)
+        assert platforms == {4}
+        mock_load.assert_called_once_with(str(archive))
+
+
+def test_detect_shader_platforms_multi_shader_finds_native_linux(tmp_path: Path):
+    from unittest.mock import MagicMock, patch
+    from uaporter.scanner.shader_detector import detect_shader_platforms
+
+    data_dir = tmp_path / "Game_Data"
+    data_dir.mkdir()
+    (data_dir / "data.unity3d").touch()
+
+    # First shader only has D3D11 (4), second shader has OpenGL Core (15)
+    s1 = MagicMock()
+    s1.type.name = "Shader"
+    s1.read_typetree.return_value = {"platforms": [4]}
+
+    s2 = MagicMock()
+    s2.type.name = "Shader"
+    s2.read_typetree.return_value = {"platforms": [15]}
+
+    mock_env = MagicMock()
+    mock_env.objects = [s1, s2]
+
+    with patch("UnityPy.load", return_value=mock_env):
+        platforms = detect_shader_platforms(data_dir)
+        assert 15 in platforms
+        assert 4 in platforms
+
+
+def test_detect_shader_platforms_handles_none_typetree(tmp_path: Path):
+    from unittest.mock import MagicMock, patch
+    from uaporter.scanner.shader_detector import detect_shader_platforms
+
+    data_dir = tmp_path / "Game_Data"
+    data_dir.mkdir()
+    (data_dir / "sharedassets0.assets").touch()
+
+    broken_shader = MagicMock()
+    broken_shader.type.name = "Shader"
+    broken_shader.read_typetree.return_value = None
+
+    mock_env = MagicMock()
+    mock_env.objects = [broken_shader]
+
+    with patch("UnityPy.load", return_value=mock_env):
+        platforms = detect_shader_platforms(data_dir)
+        assert platforms == set()
+
