@@ -205,7 +205,12 @@ def _self_heal_compile_errors(log_file_path: Path, project_path: Path, original_
     """Apply generic remedies for compiler errors found in a failed Unity build log."""
     import re
     import shutil
-    from .project_patcher import repair_tuple_collection_calls, strip_generated_decompiled_artifacts
+    from .project_patcher import (
+        fix_common_cs_syntax_errors,
+        repair_decompiler_linq_tuple_projections,
+        repair_tuple_collection_calls,
+        strip_generated_decompiled_artifacts,
+    )
 
     if not log_file_path.is_file():
         return []
@@ -219,6 +224,14 @@ def _self_heal_compile_errors(log_file_path: Path, project_path: Path, original_
     # 2. Decompiler emitted Add(a, b) on collections of tuples -> wrap the tuple.
     if "error CS1501" in log:
         remedies.extend(repair_tuple_collection_calls(project_path))
+
+    # 2b. Decompiler emitted unnamed or unescaped tuple projections in LINQ -> name tuple fields (CS1061 / CS1525).
+    if any(err in log for err in ("error CS1061", "error CS1525", "error CS1002", "error CS1513")):
+        remedies.extend(repair_decompiler_linq_tuple_projections(project_path))
+
+    # 2c. Syntax errors / decompiler artifacts -> fix syntax errors.
+    if any(err in log for err in ("error CS1513", "error CS1525", "error CS1002", "error CS0175")):
+        remedies.extend(fix_common_cs_syntax_errors(project_path))
 
     # 3. Missing namespaces/types -> restore the assembly that defines them.
     managed_dir = original_data_dir / "Managed" if original_data_dir else None
@@ -267,6 +280,32 @@ def _self_heal_compile_errors(log_file_path: Path, project_path: Path, original_
                     deps["com.unity.formats.alembic"] = "2.4.7"
                     manifest_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
                     remedies.append("Added com.unity.formats.alembic package for native Linux abci support")
+                from .project_patcher import clean_duplicate_package_assemblies
+                remedies.extend(clean_duplicate_package_assemblies(project_path))
+            except Exception:
+                pass
+
+    # 8. Missing Unity.Timeline referenced by plugins (e.g. Cinemachine)
+    if "Unity.Timeline" in log and ("is referenced by" in log or "could not be found" in log):
+        manifest_file = project_path / "Packages" / "manifest.json"
+        if manifest_file.is_file():
+            try:
+                import json
+                data = json.loads(manifest_file.read_text(encoding="utf-8"))
+                deps = data.get("dependencies", {})
+                if "com.unity.timeline" not in deps:
+                    from .project_patcher import get_timeline_package_version
+                    pv_file = project_path / "ProjectSettings" / "ProjectVersion.txt"
+                    u_ver = None
+                    if pv_file.is_file():
+                        from ..core.models import UnityVersion
+                        u_ver = UnityVersion.parse(pv_file.read_text(encoding="utf-8"))
+                    tl_ver = get_timeline_package_version(u_ver)
+                    deps["com.unity.timeline"] = tl_ver
+                    manifest_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                    lock_file = project_path / "Packages" / "packages-lock.json"
+                    lock_file.unlink(missing_ok=True)
+                    remedies.append(f"Added com.unity.timeline@{tl_ver} for native Timeline assembly support")
                 from .project_patcher import clean_duplicate_package_assemblies
                 remedies.extend(clean_duplicate_package_assemblies(project_path))
             except Exception:

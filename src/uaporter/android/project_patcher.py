@@ -43,6 +43,21 @@ def _classify_package_dll(dll_name: str) -> str | None:
     return None
 
 
+def get_timeline_package_version(unity_version: UnityVersion | None) -> str:
+    """Return the official bundled com.unity.timeline package version for a Unity release."""
+    if not unity_version or unity_version.major <= 2018:
+        return "1.0.0"
+    if unity_version.major == 2019:
+        return "1.2.14"
+    if unity_version.major == 2020:
+        return "1.4.8"
+    if unity_version.major == 2021:
+        return "1.6.4"
+    if unity_version.major == 2022:
+        return "1.7.6"
+    return "1.8.7"
+
+
 def get_essential_packages_for_unity(
     unity_version: UnityVersion | None,
     is_urp: bool = False,
@@ -329,6 +344,25 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
             updated_manifest = True
             patches.append(f"Added com.unity.formats.alembic ({alembic_ver}) for native abci support")
 
+    has_timeline = False
+    if original_data_dir and original_data_dir.is_dir():
+        for p in original_data_dir.rglob("*.dll"):
+            if "timeline" in p.name.lower():
+                has_timeline = True
+                break
+    if not has_timeline and assets_dir.is_dir():
+        for p in assets_dir.rglob("*.dll"):
+            if "timeline" in p.name.lower() or "cinemachine" in p.name.lower():
+                has_timeline = True
+                break
+
+    if has_timeline:
+        timeline_ver = get_timeline_package_version(unity_version)
+        if "com.unity.timeline" not in deps or deps.get("com.unity.timeline") != timeline_ver:
+            deps["com.unity.timeline"] = timeline_ver
+            updated_manifest = True
+            patches.append(f"Added com.unity.timeline ({timeline_ver}) for native Timeline and Cinemachine support")
+
     for pkg, ver in essential_packages.items():
         if pkg not in deps or (
             pkg in {
@@ -549,6 +583,9 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
 
     # 10.45. Repair decompiler tuple-collection calls (CS1501)
     patches.extend(repair_tuple_collection_calls(project_path))
+
+    # 10.46. Repair decompiler unnamed tuple projections in LINQ (CS1061)
+    patches.extend(repair_decompiler_linq_tuple_projections(project_path))
 
     # 10.5. Fix common C# syntax errors
     syntax_patches = fix_common_cs_syntax_errors(project_path)
@@ -2604,6 +2641,51 @@ def repair_tuple_collection_calls(project_path: Path) -> list[str]:
     return patches
 
 
+def repair_decompiler_linq_tuple_projections(project_path: Path) -> list[str]:
+    """Repair decompiler-emitted unnamed or unescaped tuple projections in LINQ (CS1061 / CS1525).
+
+    e.g. .Select((LightSource l, int i) => (l, i / 8)) followed by group p.light by p.@group
+    is repaired to .Select((LightSource l, int i) => (@light: l, @group: i / 8))
+    Prefixing with '@' avoids contextual keyword collisions (such as 'group') in query syntax.
+    """
+    import re
+    patches: list[str] = []
+    assets_dir = project_path / "Assets"
+    if not assets_dir.is_dir():
+        return patches
+
+    pattern = re.compile(
+        r'(\.Select\s*\(\s*(?:\([^)]+\)|\w+)\s*=>\s*)\((?:@?\w+\s*:\s*)?([^,]+),\s*(?:@?\w+\s*:\s*)?([^)]+)\)\)(\s*\n?\s*group\s+)(\w+)\.(\w+)(\s+by\s+)\5\.@?(\w+)'
+    )
+
+    for cs_file in assets_dir.rglob("*.cs"):
+        try:
+            content = cs_file.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+
+        if "group " not in content:
+            continue
+
+        def repl(m):
+            prefix = m.group(1)
+            expr1 = m.group(2).strip()
+            expr2 = m.group(3).strip()
+            mid1 = m.group(4)
+            var = m.group(5)
+            name1 = m.group(6)
+            mid2 = m.group(7)
+            name2 = m.group(8)
+            return f"{prefix}(@{name1.lstrip('@')}: {expr1}, @{name2.lstrip('@')}: {expr2})){mid1}{var}.{name1}{mid2}{var}.@{name2.lstrip('@')}"
+
+        new_content = pattern.sub(repl, content)
+        if new_content != content:
+            cs_file.write_text(new_content, encoding="utf-8")
+            patches.append(f"Repaired LINQ tuple projection(s) in {cs_file.name}")
+
+    return patches
+
+
 _GENERATED_TYPE_PATTERNS = (
     # Unity source generators (2021.2+): regenerated for every compiled assembly
     r"UnitySourceGeneratedAssemblyMonoScriptTypes_v\d+",
@@ -4618,22 +4700,24 @@ def fix_common_cs_syntax_errors(project_path: Path) -> list[str]:
             repaired_lines.append(line)
         content = "".join(repaired_lines)
 
-        # Guard unguarded direct property dereferences on unassigned serialized fields
+        # Clean up any corrupted member-access .if (...) calls, expression (if (...)), and duplicate if-guards
+        content = re.sub(r'(\b\w+)\.(?:if\s*\([^)]+\)\s*)+', r'\1.', content)
+        content = re.sub(r'\b\.if\s*\([^)]*\)\s*', '.', content)
+        content = re.sub(r'\(\s*if\s*\([^)]*\)\s*', '(', content)
+        content = re.sub(r'(if\s*\([^)]+\)\s*)\1+', r'\1', content)
+        content = re.sub(r'if\s*\(\s*(?:base|this)\s*!=\s*null\s*&&\s*(?:base|this)\.gameObject\s*!=\s*null\s*\)\s*', '', content)
+
+        # Guard unassigned serialized fields only on standalone statements (not preceded by '.' or '(')
         content = re.sub(
-            r'(\b(\w+)\.profile\.(?:TryGet|Get)<[^>]+>\([^)]*\);)',
-            r'if (\2 != null && \2.profile != null) \1',
+            r'(?<![\.\w(])\b([a-zA-Z_]\w*\.profile\.(?:TryGet|Get)<[^>]+>\([^)]*\);)',
+            lambda m: m.group(1) if "if (" in m.string[max(0, m.start()-40):m.start()] else f"if ({m.group(1).split('.')[0]} != null && {m.group(1).split('.')[0]}.profile != null) {m.group(1)}",
             content,
         )
         content = re.sub(
-            r'(\b(_\w*Material|material|mat)\.(?:SetFloat|SetInt|SetColor|SetTexture)\([^)]*\);)',
-            r'if (\2 != null) \1',
+            r'(?<![\.\w(])\b((_\w*Material|material|mat)\.(?:SetFloat|SetInt|SetColor|SetTexture)\([^)]*\);)',
+            lambda m: m.group(1) if "if (" in m.string[max(0, m.start()-40):m.start()] else f"if ({m.group(2)} != null) {m.group(1)}",
             content,
         )
-        content = re.sub(r'(\b(_cg\w*|\w*CanvasGroup)\.alpha\s*=)', r'if (\2 != null) \1', content)
-        content = re.sub(r'(\b(\w+)\.gameObject\.SetActive\([^)]*\);)', r'if (\2 != null && \2.gameObject != null) \1', content)
-        content = re.sub(r'(\b(\w+CustomPassGO)\.SetActive\([^)]*\);)', r'if (\2 != null) \1', content)
-        content = re.sub(r'(\b(_bloom|_vignette|_fog|_dof|_motionBlur)\.\w+\.value\s*=)', r'if (\2 != null) \1', content)
-        content = re.sub(r'(\b(_bloom|_vignette|_fog|_dof|_motionBlur)\.\w+\.overrideState\s*=)', r'if (\2 != null) \1', content)
 
         if content != original_content:
             script_file.write_text(content, encoding="utf-8")

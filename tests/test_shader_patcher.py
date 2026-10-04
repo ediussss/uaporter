@@ -1491,6 +1491,35 @@ def test_repair_tuple_collection_calls(tmp_path: Path):
     assert repair_tuple_collection_calls(tmp_path) == []
 
 
+def test_repair_decompiler_linq_tuple_projections(tmp_path: Path):
+    """Decompiler-emitted unnamed tuple projections in LINQ query are given named fields matching subsequent member accesses."""
+    from uaporter.android.project_patcher import repair_decompiler_linq_tuple_projections
+
+    scripts = tmp_path / "Assets" / "Scripts"
+    scripts.mkdir(parents=True)
+    script = scripts / "DarknessPP.cs"
+    orig_code = (
+        "using System.Linq;\n"
+        "public class DarknessPP {\n"
+        "    void Render() {\n"
+        "        foreach (var item in from p in list.Take(10).Select((Light l, int i) => (l, i / 8))\n"
+        "            group p.light by p.@group) {\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+    )
+    script.write_text(orig_code, encoding="utf-8")
+
+    patches = repair_decompiler_linq_tuple_projections(tmp_path)
+    result = script.read_text(encoding="utf-8")
+
+    assert len(patches) == 1
+    assert ".Select((Light l, int i) => (@light: l, @group: i / 8))" in result
+    assert "group p.light by p.@group" in result
+    # Idempotence: running again should make no changes
+    assert repair_decompiler_linq_tuple_projections(tmp_path) == []
+
+
 def test_ensure_editor_build_scenes(tmp_path: Path):
     """Empty m_Scenes in EditorBuildSettings.asset is populated with discovered scenes, ordering level0 first."""
     from uaporter.android.project_patcher import ensure_editor_build_scenes
@@ -1562,3 +1591,41 @@ def test_sanitize_tmp_font_assets_and_packages(tmp_path: Path):
 
     cs_res = prebuild_cs.read_text(encoding="utf-8")
     assert "fontAsset.atlasTexture != null" in cs_res
+
+
+def test_get_timeline_package_version_and_patching(tmp_path: Path):
+    """Timeline package version is resolved per Unity version and pinned in manifest."""
+    from uaporter.core.models import UnityVersion
+    from uaporter.android.project_patcher import get_timeline_package_version, patch_decompiled_project
+    import json
+
+    assert get_timeline_package_version(UnityVersion(2018, 4, 0, "f1")) == "1.0.0"
+    assert get_timeline_package_version(UnityVersion(2019, 4, 0, "f1")) == "1.2.14"
+    assert get_timeline_package_version(UnityVersion(2020, 3, 0, "f1")) == "1.4.8"
+    assert get_timeline_package_version(UnityVersion(2021, 3, 8, "f1")) == "1.6.4"
+    assert get_timeline_package_version(UnityVersion(2022, 3, 0, "f1")) == "1.7.6"
+    assert get_timeline_package_version(UnityVersion(6000, 0, 0, "f1")) == "1.8.7"
+
+    proj = tmp_path / "Proj"
+    packages_dir = proj / "Packages"
+    packages_dir.mkdir(parents=True)
+    manifest_file = packages_dir / "manifest.json"
+    manifest_file.write_text(json.dumps({"dependencies": {}}), encoding="utf-8")
+
+    assets_dir = proj / "Assets" / "Plugins"
+    assets_dir.mkdir(parents=True)
+    cinemachine_dll = assets_dir / "Cinemachine.dll"
+    cinemachine_dll.write_text("dummy", encoding="utf-8")
+
+    ps_dir = proj / "ProjectSettings"
+    ps_dir.mkdir(parents=True)
+    (ps_dir / "ProjectVersion.txt").write_text("m_EditorVersion: 2021.3.8f1\n", encoding="utf-8")
+
+    orig_dir = tmp_path / "OrigData"
+    orig_dir.mkdir()
+
+    patches = patch_decompiled_project(proj, orig_dir)
+    assert any("Added com.unity.timeline (1.6.4)" in p for p in patches)
+
+    data = json.loads(manifest_file.read_text(encoding="utf-8"))
+    assert data["dependencies"].get("com.unity.timeline") == "1.6.4"
