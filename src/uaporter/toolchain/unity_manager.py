@@ -7,6 +7,7 @@ import stat
 import shutil
 import tarfile
 import subprocess
+import struct
 import httpx
 from rich.console import Console
 from rich.progress import Progress, BarColumn, TextColumn, DownloadColumn, TransferSpeedColumn
@@ -16,6 +17,7 @@ from .cache import CacheManager
 from ..desktop.catalog import UnityPlayerCatalog
 
 console = Console()
+INSTALL_MARKER_NAME = ".uaporter_install_ok"
 
 
 class UnityManager:
@@ -26,6 +28,157 @@ class UnityManager:
         self.catalog = UnityPlayerCatalog(self.cache_mgr.cache_dir)
         self.editors_dir = self.cache_mgr.unity_dir
 
+    @classmethod
+    def verify_binary_integrity(cls, path: Path) -> tuple[bool, str]:
+        """Validate binary file integrity for ELF (Linux), PE (Windows), or Mach-O (macOS)."""
+        if not path.is_file():
+            return False, "File not found"
+        try:
+            size = path.stat().st_size
+        except OSError as e:
+            return False, f"Cannot stat file: {e}"
+
+        if size == 0:
+            return False, "File is empty (0 bytes)"
+
+        try:
+            with open(path, "rb") as f:
+                hdr = f.read(64)
+        except OSError as e:
+            return False, f"Cannot read file header: {e}"
+
+        # Executable scripts (e.g. mock stubs in tests or wrapper scripts)
+        if hdr.startswith(b"#!"):
+            return True, "Executable script"
+
+        if size < 64:
+            return False, f"Binary file too small ({size} bytes)"
+
+        # 1. ELF binaries (Linux)
+        if hdr.startswith(b"\x7fELF"):
+            ei_class = hdr[4]
+            if ei_class == 2:  # 64-bit ELF
+                e_shoff = struct.unpack_from("<Q", hdr, 40)[0]
+                e_shentsize = struct.unpack_from("<H", hdr, 58)[0]
+                e_shnum = struct.unpack_from("<H", hdr, 60)[0]
+                min_expected = (e_shoff + (e_shentsize * e_shnum)) if e_shoff > 0 else 64
+                if size < min_expected:
+                    return False, f"Truncated 64-bit ELF (size {size} < expected {min_expected} bytes)"
+                return True, "Valid 64-bit ELF binary"
+            elif ei_class == 1:  # 32-bit ELF
+                e_shoff = struct.unpack_from("<I", hdr, 32)[0]
+                e_shentsize = struct.unpack_from("<H", hdr, 46)[0]
+                e_shnum = struct.unpack_from("<H", hdr, 48)[0]
+                min_expected = (e_shoff + (e_shentsize * e_shnum)) if e_shoff > 0 else 52
+                if size < min_expected:
+                    return False, f"Truncated 32-bit ELF (size {size} < expected {min_expected} bytes)"
+                return True, "Valid 32-bit ELF binary"
+            return False, f"Unsupported ELF class ({ei_class})"
+
+        # 2. Windows PE binaries (.exe / .dll)
+        if hdr.startswith(b"MZ"):
+            e_lfanew = struct.unpack_from("<I", hdr, 60)[0] if size >= 64 else 0
+            if size < e_lfanew + 4:
+                return False, f"Truncated PE binary ({size} bytes)"
+            return True, "Valid PE binary"
+
+        # 3. macOS Mach-O binaries
+        if hdr[:4] in (b"\xfe\xed\xfa\xce", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+            return True, "Valid Mach-O binary"
+
+        if os.access(path, os.X_OK):
+            return True, "Executable binary"
+
+        return False, "Unrecognized binary format"
+
+    @classmethod
+    def verify_editor(cls, editor_path: Path, run_smoke: bool = False) -> tuple[bool, str]:
+        """Verify that an editor executable is intact and optionally run a smoke test."""
+        ok, reason = cls.verify_binary_integrity(editor_path)
+        if not ok:
+            return False, reason
+
+        version_dir = editor_path.parents[1] if len(editor_path.parents) >= 2 else editor_path.parent
+        marker_file = version_dir / INSTALL_MARKER_NAME
+
+        if marker_file.is_file() and not run_smoke:
+            return True, "Verified (marker present)"
+
+        if run_smoke or (not marker_file.is_file() and ".uaporter" in str(version_dir)):
+            from .env import get_unity_env
+            try:
+                res = subprocess.run(
+                    [str(editor_path), "-batchmode", "-nographics", "-version"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=30.0,
+                    env=get_unity_env(),
+                )
+                if res.returncode != 0:
+                    err = res.stderr.decode("utf-8", errors="ignore").strip() or f"exit code {res.returncode}"
+                    return False, f"Unity -version smoke test failed: {err}"
+                if ".uaporter" in str(version_dir):
+                    try:
+                        marker_file.write_text(f"{editor_path.stat().st_size}\n", encoding="utf-8")
+                    except OSError:
+                        pass
+            except subprocess.TimeoutExpired:
+                return False, "Unity -version smoke test timed out after 30s"
+            except Exception as e:
+                return False, f"Unity smoke execution error: {e}"
+
+        return True, "Verified"
+
+    @classmethod
+    def is_archive_valid(cls, archive_path: Path, deep_check: bool = False) -> bool:
+        """Check if a downloaded archive (.tar.xz, .pkg, .zip) is structurally intact."""
+        if not archive_path.is_file():
+            return False
+        try:
+            size = archive_path.stat().st_size
+        except OSError:
+            return False
+        if size < 1024:
+            return False
+
+        name = archive_path.name.lower()
+        if name.endswith(".tar.xz"):
+            try:
+                with open(archive_path, "rb") as f:
+                    header = f.read(6)
+                if header != b"\xfd7zXZ\x00":
+                    return False
+                with open(archive_path, "rb") as f:
+                    f.seek(-2, os.SEEK_END)
+                    footer = f.read(2)
+                if footer != b"YZ":
+                    return False
+            except OSError:
+                return False
+
+            if deep_check and shutil.which("xz"):
+                try:
+                    res = subprocess.run(
+                        ["xz", "-t", "-T0", str(archive_path)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=60.0,
+                    )
+                    return res.returncode == 0
+                except Exception:
+                    return False
+            return True
+
+        elif name.endswith(".zip"):
+            try:
+                import zipfile
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    return zf.testzip() is None
+            except Exception:
+                return False
+
+        return True
+
     def get_editor_path(self, version: UnityVersion) -> Path | None:
         """Return the path to the Unity binary if installed locally across Linux or Windows."""
         import platform
@@ -35,23 +188,31 @@ class UnityManager:
         # 1. Check in ~/.uaporter/unity/<version>/Editor/Unity(.exe)
         candidate = self.editors_dir / ver_str / "Editor" / bin_name
         if candidate.is_file():
-            if platform.system() == "Windows" or os.access(candidate, os.X_OK):
-                self.patch_bee_backend(candidate)
-                return candidate
+            ok, reason = self.verify_editor(candidate)
+            if ok:
+                if platform.system() == "Windows" or os.access(candidate, os.X_OK):
+                    self.patch_bee_backend(candidate)
+                    return candidate
+            else:
+                console.print(f"[yellow]Notice: Managed Unity {version} at {candidate} is invalid ({reason}).[/yellow]")
 
         # 2. Check standard Unity Hub default path: ~/Unity/Hub/Editor/<version>/Editor/Unity(.exe)
         hub_path = Path.home() / "Unity" / "Hub" / "Editor" / ver_str / "Editor" / bin_name
         if hub_path.is_file():
-            if platform.system() == "Windows" or os.access(hub_path, os.X_OK):
-                self.patch_bee_backend(hub_path)
-                return hub_path
+            ok, _ = self.verify_binary_integrity(hub_path)
+            if ok:
+                if platform.system() == "Windows" or os.access(hub_path, os.X_OK):
+                    self.patch_bee_backend(hub_path)
+                    return hub_path
 
         # 3. Check Windows Program Files default path: C:\Program Files\Unity\Hub\Editor\<version>\Editor\Unity.exe
         if platform.system() == "Windows":
             for base in ["C:\\Program Files", "C:\\Program Files (x86)"]:
                 p = Path(base) / "Unity" / "Hub" / "Editor" / ver_str / "Editor" / "Unity.exe"
                 if p.is_file():
-                    return p
+                    ok, _ = self.verify_binary_integrity(p)
+                    if ok:
+                        return p
 
         return None
 
@@ -193,29 +354,86 @@ class UnityManager:
 
         editor_url, android_url = urls
         target_dir = self.editors_dir / str(version)
-        target_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Download Editor if missing
-        if not (target_dir / "Editor" / "Unity").is_file():
-            archive_path = self.cache_mgr.cache_dir / f"Unity-{version}.tar.xz"
-            if not archive_path.is_file():
+        # Check if target directory has a broken installation
+        needs_editor = True
+        editor_bin = target_dir / "Editor" / "Unity"
+        if editor_bin.is_file():
+            ok, _ = self.verify_editor(editor_bin)
+            if ok:
+                needs_editor = False
+            else:
+                console.print(f"[yellow]Corrupted Unity {version} detected at {target_dir}. Cleaning up...[/yellow]")
+                shutil.rmtree(target_dir, ignore_errors=True)
+
+        archive_path = self.cache_mgr.cache_dir / f"Unity-{version}.tar.xz"
+
+        if needs_editor:
+            # 1. Download Editor if missing or invalid in cache
+            if not archive_path.is_file() or not self.is_archive_valid(archive_path):
+                if archive_path.is_file():
+                    console.print(f"[yellow]Cached archive for Unity {version} is corrupted; re-downloading...[/yellow]")
+                    archive_path.unlink(missing_ok=True)
                 console.print(f"[bold cyan]Downloading Unity Editor {version} (~1-2 GB)...[/bold cyan]")
                 self._download_file(editor_url, archive_path)
+            else:
+                console.print(f"[green]Using verified cached archive for Unity {version}: {archive_path.name}[/green]")
 
-            console.print(f"[bold cyan]Extracting Unity Editor to {target_dir}...[/bold cyan]")
-            self._extract_tar_xz(archive_path, target_dir)
-            archive_path.unlink(missing_ok=True)
+            # 2. Extract into isolated staging directory
+            staging_dir = self.editors_dir / f".staging-{version}-{os.getpid()}"
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            staging_dir.mkdir(parents=True, exist_ok=True)
 
-        # 2. Download Android Support module if requested and missing
-        if include_android and not playback_dir.is_dir() and android_url:
+            try:
+                console.print(f"[bold cyan]Extracting Unity Editor to {target_dir}...[/bold cyan]")
+                self._extract_tar_xz(archive_path, staging_dir)
+                staging_bin = staging_dir / "Editor" / "Unity"
+                if not staging_bin.is_file():
+                    raise RuntimeError(f"Unity executable not found in extracted archive at: {staging_bin}")
+
+                st = os.stat(staging_bin)
+                os.chmod(staging_bin, st.st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+                self.patch_bee_backend(staging_bin)
+
+                # Verify extracted binary integrity
+                ok, reason = self.verify_binary_integrity(staging_bin)
+                if not ok:
+                    raise RuntimeError(f"Extracted Unity binary failed integrity check: {reason}")
+
+                # Download & extract Android module into staging if requested
+                if include_android and android_url:
+                    staging_playback = staging_dir / "Editor" / "Data" / "PlaybackEngines" / "AndroidPlayer"
+                    ext = ".pkg" if android_url.endswith(".pkg") else ".tar.xz"
+                    android_pkg = self.cache_mgr.cache_dir / f"Unity-Android-{version}{ext}"
+                    if not android_pkg.is_file() or not self.is_archive_valid(android_pkg):
+                        console.print(f"[bold cyan]Downloading Android Support Module for Unity {version}...[/bold cyan]")
+                        self._download_file(android_url, android_pkg)
+                    console.print(f"[bold cyan]Extracting Android Module...[/bold cyan]")
+                    self._extract_android_module(android_pkg, staging_playback)
+
+                # Write install marker into staging
+                marker_file = staging_dir / INSTALL_MARKER_NAME
+                marker_file.write_text(f"{staging_bin.stat().st_size}\n", encoding="utf-8")
+
+                # Atomic swap into target_dir
+                if target_dir.exists():
+                    shutil.rmtree(target_dir, ignore_errors=True)
+                staging_dir.replace(target_dir)
+
+            finally:
+                if staging_dir.exists():
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+
+        elif include_android and not playback_dir.is_dir() and android_url:
+            # Editor already exists and is healthy; just add Android support
             ext = ".pkg" if android_url.endswith(".pkg") else ".tar.xz"
             android_pkg = self.cache_mgr.cache_dir / f"Unity-Android-{version}{ext}"
-            if not android_pkg.is_file():
+            if not android_pkg.is_file() or not self.is_archive_valid(android_pkg):
                 console.print(f"[bold cyan]Downloading Android Support Module for Unity {version}...[/bold cyan]")
                 self._download_file(android_url, android_pkg)
             console.print(f"[bold cyan]Extracting Android Module...[/bold cyan]")
             self._extract_android_module(android_pkg, playback_dir)
-            android_pkg.unlink(missing_ok=True)
 
         editor_bin = target_dir / "Editor" / "Unity"
         if editor_bin.is_file():
@@ -245,22 +463,36 @@ class UnityManager:
             self._extract_tar_xz(archive, dest_android_player_dir.parent)
 
     def _download_file(self, url: str, dest: Path) -> None:
-        """Stream download file with Rich progress bar."""
-        with httpx.stream("GET", url, follow_redirects=True, timeout=300.0) as response:
-            response.raise_for_status()
-            total = int(response.headers.get("content-length", 0))
+        """Stream download file with Rich progress bar to a .part file, then atomically rename."""
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        part_path = dest.with_name(f"{dest.name}.part")
+        if part_path.exists():
+            part_path.unlink(missing_ok=True)
 
-            with Progress(
-                TextColumn("[progress.description]{task.description}"),
-                BarColumn(),
-                DownloadColumn(),
-                TransferSpeedColumn(),
-            ) as progress:
-                task = progress.add_task(f"Downloading {dest.name}", total=total)
-                with open(dest, "wb") as f:
-                    for chunk in response.iter_bytes(chunk_size=1024 * 64):
-                        f.write(chunk)
-                        progress.update(task, advance=len(chunk))
+        try:
+            with httpx.stream("GET", url, follow_redirects=True, timeout=300.0) as response:
+                response.raise_for_status()
+                total = int(response.headers.get("content-length", 0))
+
+                with Progress(
+                    TextColumn("[progress.description]{task.description}"),
+                    BarColumn(),
+                    DownloadColumn(),
+                    TransferSpeedColumn(),
+                ) as progress:
+                    task = progress.add_task(f"Downloading {dest.name}", total=total)
+                    with open(part_path, "wb") as f:
+                        for chunk in response.iter_bytes(chunk_size=1024 * 64):
+                            f.write(chunk)
+                            progress.update(task, advance=len(chunk))
+
+            if total > 0 and part_path.stat().st_size != total:
+                raise IOError(f"Incomplete download: expected {total} bytes, got {part_path.stat().st_size}")
+
+            part_path.replace(dest)
+        finally:
+            if part_path.exists():
+                part_path.unlink(missing_ok=True)
 
     def _extract_tar_xz(self, archive: Path, dest_dir: Path) -> None:
         """Extract tar.xz archive."""

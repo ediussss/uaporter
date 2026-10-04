@@ -83,7 +83,10 @@ class UnityHubBridge:
                     continue
                 editor_bin = ver_dir / "Editor" / bin_name
                 if editor_bin.is_file():
-                    editors.append((ver_dir.name, editor_bin))
+                    from .unity_manager import UnityManager
+                    ok, _ = UnityManager.verify_binary_integrity(editor_bin)
+                    if ok:
+                        editors.append((ver_dir.name, editor_bin))
 
         return editors
 

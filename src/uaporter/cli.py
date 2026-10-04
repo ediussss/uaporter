@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 from pathlib import Path
+import sys
+import os
 import shutil
 import click
 from rich.console import Console
@@ -290,6 +292,144 @@ def setup_license(username: str, password: str, serial: str) -> None:
             console.print("[yellow]Activation command completed. Verify with Unity Hub if needed.[/yellow]")
     else:
         console.print("[dim]No local Unity Editor found yet. Credentials will be used when Unity is downloaded during porting.[/dim]")
+
+
+@main.command()
+@click.option("--repair", is_flag=True, default=False, help="Automatically repair any corrupted Unity editors or toolchain components.")
+def doctor(repair: bool) -> None:
+    """Diagnose toolchains, SDKs, and Unity editor integrity."""
+    from rich.table import Table
+    from .toolchain.cache import CacheManager
+    from .toolchain.unity_manager import UnityManager
+    from .core.models import UnityVersion
+    import shutil
+    import subprocess
+
+    console.print("\n[bold cyan]UAPorter Doctor Diagnostic Inspection[/bold cyan]\n")
+
+    # 1. System & Toolchains
+    sys_table = Table(title="System & Toolchains")
+    sys_table.add_column("Component", style="cyan")
+    sys_table.add_column("Status", style="bold")
+    sys_table.add_column("Details", style="dim")
+
+    # Python venv
+    in_venv = hasattr(sys, "real_prefix") or (hasattr(sys, "base_prefix") and sys.base_prefix != sys.prefix)
+    sys_table.add_row("Python VirtualEnv", "[green]Active ✅[/green]" if in_venv else "[yellow]System Python ⚠️[/yellow]", sys.prefix)
+
+    # Java 17
+    java_bin = shutil.which("java")
+    if java_bin:
+        try:
+            res = subprocess.run([java_bin, "-version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+            java_ver = res.stderr.splitlines()[0] if res.stderr else "Installed"
+            sys_table.add_row("OpenJDK / Java", "[green]Installed ✅[/green]", f"{java_bin} ({java_ver})")
+        except Exception:
+            sys_table.add_row("OpenJDK / Java", "[yellow]Error checking[/yellow]", java_bin)
+    else:
+        sys_table.add_row("OpenJDK / Java", "[red]Missing ❌[/red]", "Install OpenJDK 17 or configure JAVA_HOME")
+
+    # Android SDK
+    android_sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or str(Path.home() / ".local" / "share" / "android-toolchain" / "android-sdk")
+    sdk_path = Path(android_sdk)
+    if sdk_path.is_dir() and (sdk_path / "platform-tools").is_dir():
+        sys_table.add_row("Android SDK", "[green]Configured ✅[/green]", str(sdk_path))
+    else:
+        sys_table.add_row("Android SDK", "[yellow]Not detected[/yellow]", str(sdk_path))
+
+    # AssetRipper
+    cache_mgr = CacheManager()
+    ripper_bin = cache_mgr.get_assetripper_dir() / ("AssetRipper.GUI.Free" if sys.platform != "win32" else "AssetRipper.GUI.Free.exe")
+    if ripper_bin.is_file():
+        sys_table.add_row("AssetRipper", "[green]Installed ✅[/green]", str(ripper_bin))
+    else:
+        sys_table.add_row("AssetRipper", "[yellow]Will download on demand[/yellow]", str(ripper_bin))
+
+    console.print(sys_table)
+    console.print()
+
+    # 2. Installed Unity Editors
+    editor_table = Table(title="Installed Unity Editors")
+    editor_table.add_column("Version", style="cyan")
+    editor_table.add_column("Path", style="dim")
+    editor_table.add_column("Integrity", style="bold")
+    editor_table.add_column("Status / Action")
+
+    unity_mgr = UnityManager(cache_mgr)
+    corrupted_managed: list[tuple[str, Path, str]] = []
+
+    # Check ~/.uaporter/unity/
+    if unity_mgr.editors_dir.is_dir():
+        for ver_dir in sorted(unity_mgr.editors_dir.iterdir()):
+            if not ver_dir.is_dir() or ver_dir.name.startswith("."):
+                continue
+            bin_name = "Unity.exe" if sys.platform == "win32" else "Unity"
+            editor_bin = ver_dir / "Editor" / bin_name
+            if not editor_bin.is_file():
+                editor_table.add_row(ver_dir.name, str(ver_dir), "[red]Incomplete ❌[/red]", "Missing Editor binary")
+                corrupted_managed.append((ver_dir.name, editor_bin, "Missing Editor binary"))
+                continue
+
+            ok, reason = unity_mgr.verify_editor(editor_bin)
+            if ok:
+                editor_table.add_row(ver_dir.name, str(editor_bin), "[green]Intact ✅[/green]", "Ready for builds")
+            else:
+                editor_table.add_row(ver_dir.name, str(editor_bin), "[red]Corrupted ❌[/red]", reason)
+                corrupted_managed.append((ver_dir.name, editor_bin, reason))
+
+    # Check Unity Hub editors
+    hub_editors_dir = Path.home() / "Unity" / "Hub" / "Editor"
+    if hub_editors_dir.is_dir():
+        for ver_dir in sorted(hub_editors_dir.iterdir()):
+            if not ver_dir.is_dir():
+                continue
+            bin_name = "Unity.exe" if sys.platform == "win32" else "Unity"
+            editor_bin = ver_dir / "Editor" / bin_name
+            if editor_bin.is_file():
+                ok, reason = unity_mgr.verify_binary_integrity(editor_bin)
+                status = "[green]Intact ✅ (Hub)[/green]" if ok else f"[red]Corrupted ❌ ({reason})[/red]"
+                editor_table.add_row(ver_dir.name, str(editor_bin), status, "Managed by Unity Hub")
+
+    console.print(editor_table)
+    console.print()
+
+    # 3. Cached Download Archives
+    archive_table = Table(title="Cached Installation Archives")
+    archive_table.add_column("Archive File", style="cyan")
+    archive_table.add_column("Size", style="dim")
+    archive_table.add_column("Status", style="bold")
+
+    if cache_mgr.cache_dir.is_dir():
+        for item in sorted(cache_mgr.cache_dir.glob("Unity-*")):
+            if item.is_file():
+                size_mb = item.stat().st_size / (1024 * 1024)
+                valid = unity_mgr.is_archive_valid(item)
+                status_str = "[green]Valid Archive ✅[/green]" if valid else "[red]Corrupted / Incomplete ❌[/red]"
+                archive_table.add_row(item.name, f"{size_mb:.1f} MB", status_str)
+
+    console.print(archive_table)
+    console.print()
+
+    # Offer repairs if corrupted managed editors were found
+    if corrupted_managed:
+        console.print(f"[bold yellow]Found {len(corrupted_managed)} corrupted Unity Editor installation(s).[/bold yellow]")
+        do_repair = repair
+        if not do_repair:
+            do_repair = click.confirm("Would you like UAPorter to repair the corrupted editor(s) now?", default=True)
+
+        if do_repair:
+            for ver_str, e_path, reason in corrupted_managed:
+                console.print(f"\n[bold cyan]Repairing Unity {ver_str}...[/bold cyan]")
+                try:
+                    v = UnityVersion.parse(ver_str)
+                    repaired_path = unity_mgr.install_editor(v)
+                    console.print(f"[bold green]✓ Successfully repaired Unity {ver_str} at: {repaired_path}[/bold green]")
+                except Exception as ex:
+                    console.print(f"[bold red]Failed to repair Unity {ver_str}: {ex}[/bold red]")
+        else:
+            console.print("[dim]Run 'uaporter doctor --repair' whenever you wish to repair them.[/dim]")
+    else:
+        console.print("[bold green]✓ All toolchains and editors are in healthy operational condition.[/bold green]")
 
 
 if __name__ == "__main__":

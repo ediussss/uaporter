@@ -296,6 +296,24 @@ def _run_build_with_self_healing(
         if _verify_build_success(returncode, output_path, log_file_path, build_type):
             return
 
+        # Check if Unity crashed immediately before creating a log file (corrupted binary or missing libs)
+        if returncode in (-11, -6, 134, 139) and not log_file_path.exists():
+            editor_path = Path(cmd[0])
+            from ..toolchain.unity_manager import UnityManager
+            ok, reason = UnityManager.verify_binary_integrity(editor_path)
+            if not ok:
+                err_msg = (
+                    f"Unity editor binary at '{editor_path}' is corrupted ({reason}) and crashed with exit code {returncode}. "
+                    "Run 'uaporter doctor --repair' or re-run the port command to repair the installation."
+                )
+                raise UnityBuildError(err_msg)
+            else:
+                err_msg = (
+                    f"Unity headless {build_type} build crashed immediately with exit code {returncode} before initializing logs. "
+                    "Check system library dependencies or run 'uaporter doctor'."
+                )
+                raise UnityBuildError(err_msg)
+
         remedies = _self_heal_compile_errors(log_file_path, project_path, original_data_dir) if attempt < MAX_BUILD_ATTEMPTS else []
         if not remedies:
             err_msg = f"Unity headless {build_type} build failed with exit code {returncode}."
