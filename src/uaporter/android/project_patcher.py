@@ -1325,14 +1325,9 @@ def normalize_asset_reference_types(project_path: Path) -> int:
                 g = m.group(3).lower()
                 current_type = m.group(4)
                 if g in builtin_guids:
-                    return m.group(0)
-
-                target_ext, importer = meta_info.get(g, ("", ""))
-                if importer == "NativeFormatImporter" or target_ext in (
-                    ".asset", ".mat", ".anim", ".controller", ".overridecontroller"
-                ):
                     expected_type = "2"
                 else:
+                    target_ext, importer = meta_info.get(g, ("", ""))
                     expected_type = "3"
 
                 if current_type != expected_type:
@@ -2236,10 +2231,75 @@ def sanitize_dummy_shaders(project_path: Path, is_urp: bool = False) -> list[str
                     shader_file.write_text(new_content, encoding="utf-8")
                     patches.append(f"Sanitized URP dummy shader with authentic render passes: {shader_file.name}")
         else:
-            if 'Fallback "Diffuse"' in content and ("UI" in content or "Transparent" in content or "Sprite" in content):
-                new_content = content.replace('Fallback "Diffuse"', 'Fallback "Sprites/Default"')
-                shader_file.write_text(new_content, encoding="utf-8")
-                patches.append(f"Sanitized fallback for dummy UI/sprite shader: {shader_file.name}")
+            orig_content = content
+            is_surface_shader = "#pragma surface" in content
+            # UI / Transparent / Sprite shaders should fall back to Sprites/Default
+            if not is_surface_shader and ("UI" in content or "Transparent" in content or "Sprite" in content):
+                if 'Fallback "Diffuse"' in content:
+                    content = content.replace('Fallback "Diffuse"', 'Fallback "Sprites/Default"')
+                elif 'Fallback "Hidden/Shader Graph/FallbackError"' in content:
+                    content = content.replace('Fallback "Hidden/Shader Graph/FallbackError"', 'Fallback "Sprites/Default"')
+
+            # Decompiled Shader Graph dummy surface shaders produced by AssetRipper
+            # Repair FallbackError to standard PBR lighting fallback (Standard shader)
+            if is_surface_shader:
+                if 'Fallback "Hidden/Shader Graph/FallbackError"' in content:
+                    content = content.replace('Fallback "Hidden/Shader Graph/FallbackError"', 'Fallback "Standard"')
+                elif 'Fallback "Sprites/Default"' in content:
+                    content = content.replace('Fallback "Sprites/Default"', 'Fallback "Standard"')
+
+            # Convert material color/tint properties serialized as Vector by AssetRipper
+            # to Color so Unity deserializes and binds material m_Colors
+            content = re.sub(
+                r'(\b\w*(?:Color|Tint|Emission|Specular)\w*\s*\([^)]*,\s*)Vector(\))',
+                r'\1Color\2',
+                content,
+                flags=re.IGNORECASE,
+            )
+
+            # In 3D dummy surface shaders (#pragma surface surf Standard), ensure _Color property is declared
+            # and multiplied in surf() so materials without textures or with tint colors receive proper diffuse lighting & albedo
+            if "#pragma surface surf Standard" in content:
+                if not re.search(r'\b_Color\s*\(', content):
+                    content = re.sub(
+                        r'(Properties\s*\{)',
+                        r'\1\n\t\t_Color ("Color", Color) = (1, 1, 1, 1)',
+                        content,
+                        count=1,
+                    )
+                if not re.search(r'\b(?:fixed4|half4|float4)\s+_Color\b', content):
+                    if "sampler2D _MainTex;" in content:
+                        content = content.replace("sampler2D _MainTex;", "sampler2D _MainTex;\n\t\tfixed4 _Color;")
+                    elif "struct Input" in content:
+                        content = content.replace("struct Input", "fixed4 _Color;\n\t\tstruct Input")
+                if "_Color" in content and "* _Color" not in content and "*_Color" not in content:
+                    content = re.sub(
+                        r'(tex2D\s*\(\s*_MainTex\s*,\s*IN\.uv_MainTex\s*\))(?!\s*\*\s*_Color)',
+                        r'\1 * _Color',
+                        content,
+                    )
+                if "o.Albedo = 1;" in content:
+                    if "_MainTex" in content and "sampler2D _MainTex;" in content:
+                        content = content.replace(
+                            "o.Albedo = 1;",
+                            "fixed4 c = tex2D(_MainTex, IN.uv_MainTex) * _Color;\n\t\t\to.Albedo = c.rgb;\n\t\t\to.Alpha = c.a;",
+                        )
+                    else:
+                        content = content.replace(
+                            "o.Albedo = 1;",
+                            "o.Albedo = _Color.rgb;\n\t\t\to.Alpha = _Color.a;",
+                        )
+                if not re.search(r'Fallback\s+"[^"]+"', content):
+                    idx = content.rfind("}")
+                    if idx != -1:
+                        content = content[:idx].rstrip() + '\n\tFallback "Standard"\n}'
+
+            if content != orig_content:
+                shader_file.write_text(content, encoding="utf-8")
+                if "Sprites/Default" in content and "Sprites/Default" not in orig_content:
+                    patches.append(f"Sanitized fallback for dummy UI/sprite shader: {shader_file.name}")
+                else:
+                    patches.append(f"Sanitized dummy surface shader fallback and material properties: {shader_file.name}")
 
     return patches
 

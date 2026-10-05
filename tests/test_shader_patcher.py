@@ -1048,9 +1048,9 @@ Material:
     assert "guid: 1234567890abcdef1234567890abcdef, type: 3" in mat_text
     assert "guid: 0000000000000000f000000000000000, type: 2" in mat_text
 
-    # Check that NativeFormatImporter .asset preserved type: 2
+    # Check that NativeFormatImporter .asset was normalized to type: 3
     scene_text = scene_file.read_text(encoding="utf-8")
-    assert f"guid: {data_guid}, type: 2" in scene_text
+    assert f"guid: {data_guid}, type: 3" in scene_text
     # Check that script became type: 3
     assert f"guid: {script_guid}, type: 3" in scene_text
 
@@ -1629,3 +1629,125 @@ def test_get_timeline_package_version_and_patching(tmp_path: Path):
 
     data = json.loads(manifest_file.read_text(encoding="utf-8"))
     assert data["dependencies"].get("com.unity.timeline") == "1.6.4"
+
+
+def test_normalize_asset_reference_types_local_vs_builtin(tmp_path: Path):
+    """Validate that all project-local .mat, .asset, .anim, and .controller files are normalized to type: 3, while built-in resources retain type: 2."""
+    from uaporter.android.project_patcher import normalize_asset_reference_types
+
+    proj = tmp_path / "RefNormalizationProj"
+    assets_dir = proj / "Assets"
+    assets_dir.mkdir(parents=True)
+
+    # 1. Setup project-local assets with .meta files
+    mat_guid = "11111111111111111111111111111111"
+    asset_guid = "22222222222222222222222222222222"
+    anim_guid = "33333333333333333333333333333333"
+    ctrl_guid = "44444444444444444444444444444444"
+
+    (assets_dir / "TestMat.mat").write_text("%YAML 1.1\nMaterial:\n", encoding="utf-8")
+    (assets_dir / "TestMat.mat.meta").write_text(f"guid: {mat_guid}\nNativeFormatImporter:\n", encoding="utf-8")
+
+    (assets_dir / "TestData.asset").write_text("%YAML 1.1\nMonoBehaviour:\n", encoding="utf-8")
+    (assets_dir / "TestData.asset.meta").write_text(f"guid: {asset_guid}\nNativeFormatImporter:\n", encoding="utf-8")
+
+    (assets_dir / "TestClip.anim").write_text("%YAML 1.1\nAnimationClip:\n", encoding="utf-8")
+    (assets_dir / "TestClip.anim.meta").write_text(f"guid: {anim_guid}\nNativeFormatImporter:\n", encoding="utf-8")
+
+    (assets_dir / "TestCtrl.controller").write_text("%YAML 1.1\nAnimatorController:\n", encoding="utf-8")
+    (assets_dir / "TestCtrl.controller.meta").write_text(f"guid: {ctrl_guid}\nNativeFormatImporter:\n", encoding="utf-8")
+
+    # 2. Scene referencing project-local assets and engine built-in resources with type: 2
+    scene_file = assets_dir / "TestScene.unity"
+    scene_file.write_text(f"""%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!23 &2300000
+MeshRenderer:
+  m_Materials:
+  - {{fileID: 2100000, guid: {mat_guid}, type: 2}}
+  - {{fileID: 10300, guid: 0000000000000000f000000000000000, type: 2}}
+  - {{fileID: 10754, guid: 0000000000000000e000000000000000, type: 2}}
+--- !u!114 &11400000
+MonoBehaviour:
+  _data: {{fileID: 11400000, guid: {asset_guid}, type: 2}}
+--- !u!95 &9500000
+Animator:
+  m_Controller: {{fileID: 9100000, guid: {ctrl_guid}, type: 2}}
+--- !u!74 &7400000
+AnimationClip:
+  _clip: {{fileID: 7400000, guid: {anim_guid}, type: 2}}
+""", encoding="utf-8")
+
+    modified_count = normalize_asset_reference_types(proj)
+    assert modified_count >= 1
+
+    scene_content = scene_file.read_text(encoding="utf-8")
+
+    # Local assets must be normalized to type: 3
+    assert f"guid: {mat_guid}, type: 3" in scene_content
+    assert f"guid: {asset_guid}, type: 3" in scene_content
+    assert f"guid: {anim_guid}, type: 3" in scene_content
+    assert f"guid: {ctrl_guid}, type: 3" in scene_content
+
+    # Engine built-in resources must retain type: 2
+    assert "guid: 0000000000000000f000000000000000, type: 2" in scene_content
+    assert "guid: 0000000000000000e000000000000000, type: 2" in scene_content
+
+
+def test_sanitize_dummy_shader_graph_fallbacks_and_properties(tmp_path: Path):
+    """Validate that dummy Shader Graph shaders repair FallbackError to Standard and convert Vector color properties to Color."""
+    from uaporter.android.project_patcher import sanitize_dummy_shaders
+
+    proj = tmp_path / "ShaderProj"
+    shader_dir = proj / "Assets" / "Shader"
+    shader_dir.mkdir(parents=True)
+
+    tv_shader = shader_dir / "Shader Graphs_TV.shader"
+    tv_shader.write_text("""Shader "Shader Graphs/TV" {
+	Properties {
+		_MainTex ("Texture", 2D) = "white" {}
+		_Color ("Color", Vector) = (0.5,0.5,0.5,1)
+		_Ambient_Occlusion ("Ambient Occlusion", Range(0, 1)) = 0.5
+	}
+	//DummyShaderTextExporter
+	SubShader{
+		Tags { "RenderType"="Opaque" }
+		LOD 200
+		CGPROGRAM
+#pragma surface surf Standard
+#pragma target 3.0
+
+		sampler2D _MainTex;
+		fixed4 _Color;
+		struct Input
+		{
+			float2 uv_MainTex;
+		};
+		
+		void surf(Input IN, inout SurfaceOutputStandard o)
+		{
+			fixed4 c = tex2D(_MainTex, IN.uv_MainTex) * _Color;
+			o.Albedo = c.rgb;
+			o.Alpha = c.a;
+		}
+		ENDCG
+	}
+	Fallback "Hidden/Shader Graph/FallbackError"
+}
+""", encoding="utf-8")
+
+    patches = sanitize_dummy_shaders(proj, is_urp=False)
+    assert any("Sanitized dummy surface shader" in p for p in patches)
+
+    content = tv_shader.read_text(encoding="utf-8")
+    # Verify Fallback was repaired to Standard
+    assert 'Fallback "Standard"' in content
+    assert 'Fallback "Hidden/Shader Graph/FallbackError"' not in content
+
+    # Verify Vector was converted to Color for _Color property
+    assert '_Color ("Color", Color)' in content
+    assert '_Color ("Color", Vector)' not in content
+
+    # Verify surface shader Standard PBR lighting pass remains intact
+    assert '#pragma surface surf Standard' in content
+
