@@ -139,11 +139,13 @@ def test_run_windows_installer_elevates_on_winerror_740(tmp_path: Path):
 
     err = OSError("elevation required")
     err.winerror = 740
+    mock_proc = MagicMock(returncode=0)
+    mock_proc.poll.return_value = 0
 
-    with patch("subprocess.run", side_effect=[err, MagicMock(returncode=0)]) as run_mock:
+    with patch("subprocess.Popen", side_effect=[err, mock_proc]) as popen_mock:
         UnityManager._run_windows_installer(installer, str(tmp_path / "Unity"))
 
-    assert run_mock.call_count == 2
-    ps_cmd = run_mock.call_args_list[1][0][0]
+    assert popen_mock.call_count == 2
+    ps_cmd = popen_mock.call_args_list[1][0][0]
     assert ps_cmd[0] == "powershell"
     assert "-Verb RunAs" in ps_cmd[-1]

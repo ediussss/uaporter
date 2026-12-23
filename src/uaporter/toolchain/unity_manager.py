@@ -357,11 +357,47 @@ class UnityManager:
         return None
 
     @staticmethod
+    def _dir_size_bytes(path: Path) -> int:
+        total = 0
+        if not path.is_dir():
+            return 0
+        for root, _dirs, files in os.walk(path):
+            for fname in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, fname))
+                except OSError:
+                    pass
+        return total
+
+    @staticmethod
     def _run_windows_installer(installer_path: Path, nsis_dest: str) -> None:
         """Run a silent Unity NSIS installer on Windows, elevating via UAC on WinError 740."""
+        import time
+        from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+
         args = ["/S", f"/D={nsis_dest}"]
+        dest_path = Path(nsis_dest)
+
+        def _wait_with_spinner(proc: subprocess.Popen, label: str) -> int:
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[bold cyan]{task.description}[/bold cyan]"),
+                TextColumn("[yellow]{task.fields[status]}[/yellow]"),
+                TimeElapsedColumn(),
+                console=console,
+            ) as progress:
+                task_id = progress.add_task(label, status="Starting...")
+                while proc.poll() is None:
+                    size_gb = UnityManager._dir_size_bytes(dest_path) / (1024 ** 3)
+                    progress.update(task_id, status=f"{size_gb:.2f} GB on disk")
+                    time.sleep(1.5)
+                return proc.returncode
+
         try:
-            subprocess.run([str(installer_path), *args], check=True)
+            proc = subprocess.Popen([str(installer_path), *args])
+            rc = _wait_with_spinner(proc, f"Installing {installer_path.name}")
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, [str(installer_path), *args])
             return
         except OSError as exc:
             if getattr(exc, "winerror", None) != 740:
@@ -380,14 +416,14 @@ class UnityManager:
             f"-Verb RunAs -Wait -PassThru; "
             f"exit $p.ExitCode"
         )
-        res = subprocess.run(
+        proc = subprocess.Popen(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
-            check=False,
         )
-        if res.returncode != 0:
+        rc = _wait_with_spinner(proc, f"Installing {installer_path.name} (elevated)")
+        if rc != 0:
             raise RuntimeError(
                 f"Elevated Unity installer '{installer_path.name}' failed or was cancelled "
-                f"(exit code {res.returncode})."
+                f"(exit code {rc})."
             )
 
     def install_editor(
