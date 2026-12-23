@@ -364,8 +364,15 @@ class UnityManager:
     ) -> Path:
         """Download and extract Unity Editor and optionally Android/Linux support modules automatically."""
         existing = self.get_editor_path(version)
-        playback_dir = (self.editors_dir / str(version) / "Editor" / "Data" / "PlaybackEngines" / "AndroidPlayer")
-        linux_playback_dir = (self.editors_dir / str(version) / "Editor" / "Data" / "PlaybackEngines" / "LinuxStandaloneSupport")
+        if existing:
+            existing_root = existing.parents[1] if len(existing.parents) >= 2 else existing.parent
+            playback_dir = existing.parent / "Data" / "PlaybackEngines" / "AndroidPlayer"
+            linux_playback_dir = existing.parent / "Data" / "PlaybackEngines" / "LinuxStandaloneSupport"
+            target_dir = existing_root
+        else:
+            target_dir = self.editors_dir / str(version)
+            playback_dir = target_dir / "Editor" / "Data" / "PlaybackEngines" / "AndroidPlayer"
+            linux_playback_dir = target_dir / "Editor" / "Data" / "PlaybackEngines" / "LinuxStandaloneSupport"
         android_ok = (not include_android or playback_dir.is_dir())
         linux_ok = (not include_linux or linux_playback_dir.is_dir())
         if existing and android_ok and linux_ok:
@@ -380,7 +387,8 @@ class UnityManager:
             )
 
         editor_url, android_url = urls
-        target_dir = self.editors_dir / str(version)
+        if not existing:
+            target_dir = self.editors_dir / str(version)
         import platform
         is_windows = platform.system() == "Windows"
         bin_name = "Unity.exe" if is_windows else "Unity"
@@ -397,6 +405,7 @@ class UnityManager:
                 shutil.rmtree(target_dir, ignore_errors=True)
 
         if is_windows and editor_url.lower().endswith(".exe"):
+            nsis_dest = str(target_dir).rstrip("\\/")
             installer_path = self.cache_mgr.cache_dir / f"Unity-{version}.exe"
             if needs_editor:
                 if not installer_path.is_file() or not self.is_archive_valid(installer_path):
@@ -404,7 +413,7 @@ class UnityManager:
                     self._download_file(editor_url, installer_path)
                 console.print(f"[bold cyan]Installing Unity Editor {version} to {target_dir}...[/bold cyan]")
                 target_dir.mkdir(parents=True, exist_ok=True)
-                subprocess.run([str(installer_path), "/S", f"/D={target_dir}"], check=True)
+                subprocess.run([str(installer_path), "/S", f"/D={nsis_dest}"], check=True)
                 ok, reason = self.verify_binary_integrity(editor_bin)
                 if not ok:
                     raise RuntimeError(f"Installed Unity binary failed integrity check: {reason}")
@@ -416,7 +425,7 @@ class UnityManager:
                     console.print(f"[bold cyan]Downloading Android Support Module for Unity {version}...[/bold cyan]")
                     self._download_file(android_url, android_exe)
                 console.print("[bold cyan]Installing Android Module...[/bold cyan]")
-                subprocess.run([str(android_exe), "/S", f"/D={target_dir}"], check=True)
+                subprocess.run([str(android_exe), "/S", f"/D={nsis_dest}"], check=True)
 
             if include_linux and not linux_playback_dir.is_dir():
                 linux_url = self.resolve_linux_support_url(version)
@@ -426,7 +435,7 @@ class UnityManager:
                         console.print(f"[bold cyan]Downloading Linux Build Support (Mono) for Unity {version}...[/bold cyan]")
                         self._download_file(linux_url, linux_exe)
                     console.print("[bold cyan]Installing Linux Build Support Module...[/bold cyan]")
-                    subprocess.run([str(linux_exe), "/S", f"/D={target_dir}"], check=True)
+                    subprocess.run([str(linux_exe), "/S", f"/D={nsis_dest}"], check=True)
 
             if editor_bin.is_file():
                 console.print(f"[bold green]Unity {version} configured successfully![/bold green]")
@@ -513,17 +522,28 @@ class UnityManager:
         raise RuntimeError(f"Unity executable not found after extracting {target_dir}")
 
     def _extract_android_module(self, archive: Path, dest_android_player_dir: Path) -> None:
-        """Extract Android playback engine module (supports both .tar.xz and .pkg formats)."""
+        """Extract Android playback engine module (supports .tar.xz and .pkg formats)."""
         dest_android_player_dir.mkdir(parents=True, exist_ok=True)
         if archive.name.endswith(".pkg"):
-            # Use 7z to extract Payload, then bsdtar/tar to unpack
+            seven_zip = shutil.which("7z") or shutil.which("7zz")
+            bsdtar = shutil.which("bsdtar")
+            if not seven_zip or not bsdtar:
+                missing = []
+                if not seven_zip:
+                    missing.append("7z (p7zip-full)")
+                if not bsdtar:
+                    missing.append("bsdtar (libarchive-tools)")
+                raise RuntimeError(
+                    f"Extracting Unity .pkg Android module requires {', '.join(missing)}. "
+                    "Install them and retry."
+                )
             tmp_extract = archive.parent / "pkg_temp"
             tmp_extract.mkdir(parents=True, exist_ok=True)
             try:
-                subprocess.run(["7z", "e", str(archive), "TargetSupport.pkg.tmp/Payload", f"-o{tmp_extract}", "-y"], check=True, stdout=subprocess.DEVNULL)
+                subprocess.run([seven_zip, "e", str(archive), "TargetSupport.pkg.tmp/Payload", f"-o{tmp_extract}", "-y"], check=True, stdout=subprocess.DEVNULL)
                 payload_file = tmp_extract / "Payload"
                 if payload_file.is_file():
-                    subprocess.run(["bsdtar", "-xf", str(payload_file), "-C", str(dest_android_player_dir)], check=True)
+                    subprocess.run([bsdtar, "-xf", str(payload_file), "-C", str(dest_android_player_dir)], check=True)
             finally:
                 shutil.rmtree(tmp_extract, ignore_errors=True)
         else:

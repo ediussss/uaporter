@@ -59,12 +59,21 @@ namespace UAPorter.Editor
                 UnityEngine.Debug.Log("[UAPorter] Android Mono backend detected; targeting ARMv7 (ARM64 requires IL2CPP).");
             }
 #endif
+#if UNITY_5_6_OR_NEWER
             PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel24; // Android 7.0+
+#else
+            PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel21;
+#endif
+#if UNITY_2018_1_OR_NEWER
+            PlayerSettings.Android.targetSdkVersion = AndroidSdkVersions.AndroidApiLevelAuto;
+#endif
+#if UNITY_5_5_OR_NEWER
             PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
             PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new GraphicsDeviceType[] {
                 GraphicsDeviceType.OpenGLES3,
                 GraphicsDeviceType.Vulkan
             });
+#endif
             
             TMPFontSanitizer.SanitizeFonts();
             SanitizeFMODSettings();
@@ -126,11 +135,13 @@ namespace UAPorter.Editor
 
             UnityEngine.Debug.Log(string.Format("[UAPorter] Starting Headless Linux Standalone Build -> {0}", outputPath));
 
+#if UNITY_5_5_OR_NEWER
             PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.StandaloneLinux64, false);
             PlayerSettings.SetGraphicsAPIs(BuildTarget.StandaloneLinux64, new GraphicsDeviceType[] {
                 GraphicsDeviceType.OpenGLCore,
                 GraphicsDeviceType.Vulkan
             });
+#endif
 
             TMPFontSanitizer.SanitizeFonts();
             SanitizeFMODSettings();

@@ -57,9 +57,59 @@ class UnityHubBridge:
         return None
 
     @staticmethod
+    def _discover_hub_config_editors(system: str, bin_name: str) -> tuple[list[Path], list[tuple[str, Path]]]:
+        """Read Unity Hub secondaryInstallPath.json and editors-v2.json for custom install drives."""
+        import json
+
+        extra_dirs: list[Path] = []
+        extra_editors: list[tuple[str, Path]] = []
+
+        if system == "Windows":
+            appdata = os.environ.get("APPDATA", "")
+            hub_cfg_dirs = [Path(appdata) / "UnityHub"] if appdata else []
+        elif system == "Darwin":
+            hub_cfg_dirs = [Path.home() / "Library" / "Application Support" / "UnityHub"]
+        else:
+            hub_cfg_dirs = [Path.home() / ".config" / "UnityHub"]
+
+        for cfg_dir in hub_cfg_dirs:
+            sec_file = cfg_dir / "secondaryInstallPath.json"
+            if sec_file.is_file():
+                try:
+                    raw = json.loads(sec_file.read_text(encoding="utf-8"))
+                    if isinstance(raw, str) and raw.strip():
+                        extra_dirs.append(Path(raw.strip()))
+                except (OSError, json.JSONDecodeError):
+                    pass
+
+            editors_v2 = cfg_dir / "editors-v2.json"
+            if editors_v2.is_file():
+                try:
+                    data = json.loads(editors_v2.read_text(encoding="utf-8"))
+                    entries = data.get("data", []) if isinstance(data, dict) else []
+                    for entry in entries:
+                        if not isinstance(entry, dict):
+                            continue
+                        ver = entry.get("version")
+                        locs = entry.get("location")
+                        if not ver or not locs:
+                            continue
+                        if isinstance(locs, str):
+                            locs = [locs]
+                        for loc in locs:
+                            p = Path(loc)
+                            if p.is_file() and p.name.lower() == bin_name.lower():
+                                extra_editors.append((str(ver), p))
+                except (OSError, json.JSONDecodeError):
+                    pass
+
+        return extra_dirs, extra_editors
+
+    @staticmethod
     def get_installed_editors() -> list[tuple[str, Path]]:
         """List editors registered with Unity Hub or found in Hub directories."""
-        editors = []
+        editors: list[tuple[str, Path]] = []
+        seen_paths: set[Path] = set()
         system = platform.system()
         bin_name = "Unity.exe" if system == "Windows" else "Unity"
 
@@ -75,18 +125,30 @@ class UnityHubBridge:
         elif system == "Darwin":
             search_dirs.append(Path("/Applications/Unity/Hub/Editor"))
 
+        extra_dirs, extra_editors = UnityHubBridge._discover_hub_config_editors(system, bin_name)
+        search_dirs.extend(extra_dirs)
+
+        from .unity_manager import UnityManager
+
+        def _register(ver_name: str, editor_bin: Path) -> None:
+            resolved = editor_bin.resolve()
+            if resolved in seen_paths or not editor_bin.is_file():
+                return
+            ok, _ = UnityManager.verify_binary_integrity(editor_bin)
+            if ok:
+                seen_paths.add(resolved)
+                editors.append((ver_name, editor_bin))
+
+        for ver_name, editor_bin in extra_editors:
+            _register(ver_name, editor_bin)
+
         for s_dir in search_dirs:
             if not s_dir.is_dir():
                 continue
             for ver_dir in s_dir.iterdir():
                 if not ver_dir.is_dir():
                     continue
-                editor_bin = ver_dir / "Editor" / bin_name
-                if editor_bin.is_file():
-                    from .unity_manager import UnityManager
-                    ok, _ = UnityManager.verify_binary_integrity(editor_bin)
-                    if ok:
-                        editors.append((ver_dir.name, editor_bin))
+                _register(ver_dir.name, ver_dir / "Editor" / bin_name)
 
         return editors
 

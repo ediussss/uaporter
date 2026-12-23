@@ -53,6 +53,7 @@ namespace UAPorter.Runtime
 
         private void CheckControllers()
         {
+#if ENABLE_LEGACY_INPUT_MANAGER || !ENABLE_INPUT_SYSTEM
             string[] joysticks = Input.GetJoystickNames();
             bool hasGamepad = false;
             foreach (string joy in joysticks)
@@ -72,6 +73,7 @@ namespace UAPorter.Runtime
                     overlayCanvas.gameObject.SetActive(!_controllersDetected);
                 }
             }
+#endif
         }
     }
 }

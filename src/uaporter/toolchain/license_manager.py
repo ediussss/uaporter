@@ -14,12 +14,28 @@ class UnityLicenseManager:
 
     @staticmethod
     def get_system_license_file() -> Path | None:
-        """Find Unity_lic.ulf on standard OS paths."""
+        """Find Unity_lic.ulf or UnityEntitlementLicense.xml (Hub 3.x) on standard OS paths."""
+        import os
+
         candidates = [
+            # Linux (legacy .ulf + modern Hub 3.x entitlement XML)
             Path.home() / ".local" / "share" / "unity3d" / "Unity" / "Unity_lic.ulf",
+            Path.home() / ".config" / "unity3d" / "Unity" / "licenses" / "UnityEntitlementLicense.xml",
+            # macOS
             Path("/Library/Application Support/Unity/Unity_lic.ulf"),
+            Path.home() / "Library" / "Unity" / "licenses" / "UnityEntitlementLicense.xml",
+            # Windows (legacy .ulf + Hub 3.x entitlement XML)
             Path.home() / "AppData" / "Local" / "Unity" / "Unity_lic.ulf",
         ]
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "Unity" / "Unity_lic.ulf")
+            candidates.append(Path(local_app_data) / "Unity" / "licenses" / "UnityEntitlementLicense.xml")
+        program_data = os.environ.get("PROGRAMDATA")
+        if program_data:
+            candidates.append(Path(program_data) / "Unity" / "Unity_lic.ulf")
+            candidates.append(Path(program_data) / "Unity" / "licenses" / "UnityEntitlementLicense.xml")
+
         for p in candidates:
             if p.is_file():
                 return p

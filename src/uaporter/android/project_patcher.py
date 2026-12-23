@@ -146,10 +146,10 @@ def get_essential_packages_for_unity(
     pkgs = {
         "com.unity.ugui": "1.0.0",
         "com.unity.textmeshpro": "3.0.6",
+        "com.unity.2d.sprite": "1.0.0",
+        "com.unity.2d.tilemap": "1.0.0",
     }
     if unity_version.major == 2022:
-        pkgs["com.unity.2d.sprite"] = "1.0.0"
-        pkgs["com.unity.2d.tilemap"] = "1.0.0"
         if is_hdrp:
             pkgs["com.unity.render-pipelines.high-definition"] = "14.0.11"
             pkgs["com.unity.render-pipelines.core"] = "14.0.11"
@@ -363,6 +363,26 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
             updated_manifest = True
             patches.append(f"Added com.unity.timeline ({timeline_ver}) for native Timeline and Cinemachine support")
 
+    has_2d = False
+    if original_data_dir and original_data_dir.is_dir():
+        for p in original_data_dir.rglob("*.dll"):
+            low = p.name.lower()
+            if "tilemap" in low or "unity.2d." in low:
+                has_2d = True
+                break
+    if not has_2d and assets_dir.is_dir():
+        for p in assets_dir.rglob("*.dll"):
+            low = p.name.lower()
+            if "tilemap" in low or "unity.2d." in low:
+                has_2d = True
+                break
+    if has_2d and (not unity_version or unity_version.major >= 2020):
+        for pkg_2d in ("com.unity.2d.sprite", "com.unity.2d.tilemap"):
+            if pkg_2d not in deps:
+                deps[pkg_2d] = "1.0.0"
+                updated_manifest = True
+                patches.append(f"Added {pkg_2d} (1.0.0) for detected 2D/Tilemap assets")
+
     for pkg, ver in essential_packages.items():
         if pkg not in deps or (
             pkg in {
@@ -379,30 +399,20 @@ def patch_decompiled_project(project_path: Path, original_data_dir: Path) -> lis
             updated_manifest = True
             patches.append(f"Pinned package dependency: {pkg}@{ver}")
 
-    if updated_manifest:
+    if updated_manifest and (not unity_version or unity_version.major >= 2018):
         with open(manifest_file, "w", encoding="utf-8") as f:
             json.dump({"dependencies": deps}, f, indent=2)
-        # A stale lock file can keep Unity importing the previous package
-        # train (for example URP 7.7.1 after selecting 7.1.8). Let the
-        # editor resolve the manifest again instead of compiling mismatched
-        # package sources.
+        # Remove packages-lock.json whenever manifest dependencies change so
+        # Unity resolves newly pinned or added packages cleanly.
         lock_file = packages_dir / "packages-lock.json"
-        try:
-            lock_data = json.loads(lock_file.read_text(encoding="utf-8"))
-            locked = lock_data.get("dependencies", {})
-            changed_packages = {
-                package
-                for package, version in essential_packages.items()
-                if package in locked and locked[package].get("version") != version
-            }
-            if changed_packages:
+        if lock_file.is_file():
+            try:
                 lock_file.unlink()
                 patches.append(
-                    "Removed stale package lock after Unity compatibility "
-                    f"changes: {', '.join(sorted(changed_packages))}"
+                    "Removed stale package lock after manifest dependency updates"
                 )
-        except (OSError, json.JSONDecodeError, AttributeError):
-            pass
+            except OSError:
+                pass
 
     # 2. If packages provide TextMeshPro, PostProcessing, or URP/HDRP, extract their GUIDs, remap scenes/prefabs, then clean up redundant DLLs
     extracted_tmp_guids: set[str] = set()
