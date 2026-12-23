@@ -26,6 +26,8 @@ class AssetRipperManager:
         self.ripper_dir = self.cache_mgr.get_assetripper_dir()
         bin_name = "AssetRipper.exe" if platform.system() == "Windows" else "AssetRipper"
         self.binary_path = self.ripper_dir / bin_name
+        self.last_log_path: Path | None = None
+        self.last_error_summary: str = ""
 
     def is_installed(self) -> bool:
         if platform.system() == "Windows":
@@ -88,55 +90,72 @@ class AssetRipperManager:
 
         from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 
+        log_path = output_project_path / "assetripper.log"
+        self.last_log_path = log_path
+        self.last_error_summary = ""
+        error_lines: list[str] = []
+
         current_status = f"Reading {game_data_path.name}..."
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             universal_newlines=True,
         )
 
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[bold cyan]{task.description}[/bold cyan]"),
-            TextColumn("[yellow]{task.fields[status]}[/yellow]"),
-            TimeElapsedColumn(),
-            console=console,
-        ) as progress:
-            task_id = progress.add_task(f"Extracting {game_data_path.name}", status=current_status)
+        with open(log_path, "w", encoding="utf-8", errors="replace") as log_file:
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[bold cyan]{task.description}[/bold cyan]"),
+                TextColumn("[yellow]{task.fields[status]}[/yellow]"),
+                TimeElapsedColumn(),
+                console=console,
+            ) as progress:
+                task_id = progress.add_task(f"Extracting {game_data_path.name}", status=current_status)
 
-            if proc.stdout:
-                for line in proc.stdout:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    if "Attempting to read files from" in line or "Collecting game files" in line:
-                        current_status = "Scanning game files..."
-                        progress.update(task_id, status=current_status)
-                    elif "Loaded" in line and ("files" in line or "assets" in line):
-                        current_status = line.split(" in ")[0].strip()
-                        progress.update(task_id, status=current_status)
-                    elif "Exporting Project Settings" in line:
-                        current_status = "Exporting Project Settings..."
-                        progress.update(task_id, status=current_status)
-                    elif "Exporting Engine Assets" in line:
-                        current_status = "Exporting Engine Assets..."
-                        progress.update(task_id, status=current_status)
-                    elif "Exporting Assets" in line:
-                        current_status = "Extracting textures, meshes & audio..."
-                        progress.update(task_id, status=current_status)
-                    elif "Exporting Project" in line or "Generating Asset Collections" in line:
-                        current_status = "Generating Unity project..."
-                        progress.update(task_id, status=current_status)
-                    elif "Moving exported files" in line or "Moving files" in line:
-                        current_status = "Finalizing project directory..."
-                        progress.update(task_id, status=current_status)
-                    elif "Game file" in line and "found" in line:
-                        fname = line.split("Game file '")[-1].split("'")[0]
-                        current_status = f"Reading {fname}..."
-                        progress.update(task_id, status=current_status)
+                if proc.stdout:
+                    for raw_line in proc.stdout:
+                        log_file.write(raw_line)
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        low = line.lower()
+                        if any(tok in low for tok in ("error", "exception", "fatal", "crash", "failed")):
+                            error_lines.append(line)
+                            if len(error_lines) > 12:
+                                error_lines.pop(0)
+                        if "Attempting to read files from" in line or "Collecting game files" in line:
+                            current_status = "Scanning game files..."
+                            progress.update(task_id, status=current_status)
+                        elif "Loaded" in line and ("files" in line or "assets" in line):
+                            current_status = line.split(" in ")[0].strip()
+                            progress.update(task_id, status=current_status)
+                        elif "Exporting Project Settings" in line:
+                            current_status = "Exporting Project Settings..."
+                            progress.update(task_id, status=current_status)
+                        elif "Exporting Engine Assets" in line:
+                            current_status = "Exporting Engine Assets..."
+                            progress.update(task_id, status=current_status)
+                        elif "Exporting Assets" in line:
+                            current_status = "Extracting textures, meshes & audio..."
+                            progress.update(task_id, status=current_status)
+                        elif "Exporting Project" in line or "Generating Asset Collections" in line:
+                            current_status = "Generating Unity project..."
+                            progress.update(task_id, status=current_status)
+                        elif "Moving exported files" in line or "Moving files" in line:
+                            current_status = "Finalizing project directory..."
+                            progress.update(task_id, status=current_status)
+                        elif "Game file" in line and "found" in line:
+                            fname = line.split("Game file '")[-1].split("'")[0]
+                            current_status = f"Reading {fname}..."
+                            progress.update(task_id, status=current_status)
 
-            proc.wait()
-            return proc.returncode == 0
+                proc.wait()
+
+        if proc.returncode != 0 and error_lines:
+            self.last_error_summary = " | ".join(error_lines[-5:])
+        return proc.returncode == 0

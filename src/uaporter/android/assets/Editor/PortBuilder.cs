@@ -11,6 +11,7 @@ using UnityEditor.Build.Reporting;
 using UnityEditor.SceneManagement;
 #endif
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace UAPorter.Editor
 {
@@ -45,9 +46,25 @@ namespace UAPorter.Editor
             EditorUserBuildSettings.androidBuildSystem = AndroidBuildSystem.Gradle;
 
 #if UNITY_2018_1_OR_NEWER
-            PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
+            // Mono on Android only supports ARMv7 (32-bit); ARM64 strictly requires IL2CPP.
+            ScriptingImplementation androidBackend = PlayerSettings.GetScriptingBackend(BuildTargetGroup.Android);
+            if (androidBackend == ScriptingImplementation.IL2CPP)
+            {
+                PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARM64;
+            }
+            else
+            {
+                PlayerSettings.SetScriptingBackend(BuildTargetGroup.Android, ScriptingImplementation.Mono2x);
+                PlayerSettings.Android.targetArchitectures = AndroidArchitecture.ARMv7;
+                UnityEngine.Debug.Log("[UAPorter] Android Mono backend detected; targeting ARMv7 (ARM64 requires IL2CPP).");
+            }
 #endif
             PlayerSettings.Android.minSdkVersion = AndroidSdkVersions.AndroidApiLevel24; // Android 7.0+
+            PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.Android, false);
+            PlayerSettings.SetGraphicsAPIs(BuildTarget.Android, new GraphicsDeviceType[] {
+                GraphicsDeviceType.OpenGLES3,
+                GraphicsDeviceType.Vulkan
+            });
             
             TMPFontSanitizer.SanitizeFonts();
             SanitizeFMODSettings();
@@ -108,6 +125,12 @@ namespace UAPorter.Editor
             Directory.CreateDirectory(Path.GetDirectoryName(outputPath) ?? "build");
 
             UnityEngine.Debug.Log(string.Format("[UAPorter] Starting Headless Linux Standalone Build -> {0}", outputPath));
+
+            PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.StandaloneLinux64, false);
+            PlayerSettings.SetGraphicsAPIs(BuildTarget.StandaloneLinux64, new GraphicsDeviceType[] {
+                GraphicsDeviceType.OpenGLCore,
+                GraphicsDeviceType.Vulkan
+            });
 
             TMPFontSanitizer.SanitizeFonts();
             SanitizeFMODSettings();

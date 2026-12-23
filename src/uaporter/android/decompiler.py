@@ -61,7 +61,12 @@ def decompile_game(
 
         if not assets_dir.is_dir():
             if not success:
-                raise DecompilationError("AssetRipper failed to extract Unity project.")
+                detail = ""
+                if getattr(ripper, "last_error_summary", ""):
+                    detail += f" Details: {ripper.last_error_summary}"
+                if getattr(ripper, "last_log_path", None):
+                    detail += f" (log: {ripper.last_log_path})"
+                raise DecompilationError(f"AssetRipper failed to extract Unity project.{detail}")
             # Create Assets directory if empty extraction
             assets_dir.mkdir(parents=True, exist_ok=True)
 

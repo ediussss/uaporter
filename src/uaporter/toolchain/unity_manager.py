@@ -337,11 +337,38 @@ class UnityManager:
 
         return None
 
-    def install_editor(self, version: UnityVersion, include_android: bool = False) -> Path:
-        """Download and extract Unity Editor and optionally Android support module automatically."""
+    def resolve_linux_support_url(self, version: UnityVersion) -> str | None:
+        """Find the Linux Standalone Support (Mono) installer URL for cross-compiling from Windows."""
+        catalog_data = self.catalog.fetch_catalog()
+        ver_str = str(version)
+
+        for release in catalog_data.get("official", []):
+            if release.get("version") == ver_str:
+                for mod in release.get("modules", []):
+                    if mod.get("id") in ("linux-mono", "linux"):
+                        return mod.get("downloadUrl")
+
+        changeset = self.KNOWN_CHANGESETS.get(ver_str) or self.find_changeset_online(ver_str)
+        if changeset:
+            return (
+                f"https://download.unity3d.com/download_unity/{changeset}/"
+                f"TargetSupportInstaller/UnitySetup-Linux-Mono-Support-for-Editor-{ver_str}.exe"
+            )
+        return None
+
+    def install_editor(
+        self,
+        version: UnityVersion,
+        include_android: bool = False,
+        include_linux: bool = False,
+    ) -> Path:
+        """Download and extract Unity Editor and optionally Android/Linux support modules automatically."""
         existing = self.get_editor_path(version)
         playback_dir = (self.editors_dir / str(version) / "Editor" / "Data" / "PlaybackEngines" / "AndroidPlayer")
-        if existing and (not include_android or playback_dir.is_dir()):
+        linux_playback_dir = (self.editors_dir / str(version) / "Editor" / "Data" / "PlaybackEngines" / "LinuxStandaloneSupport")
+        android_ok = (not include_android or playback_dir.is_dir())
+        linux_ok = (not include_linux or linux_playback_dir.is_dir())
+        if existing and android_ok and linux_ok:
             console.print(f"[green]Using existing Unity Editor {version} at: {existing}[/green]")
             return existing
 
@@ -390,6 +417,16 @@ class UnityManager:
                     self._download_file(android_url, android_exe)
                 console.print("[bold cyan]Installing Android Module...[/bold cyan]")
                 subprocess.run([str(android_exe), "/S", f"/D={target_dir}"], check=True)
+
+            if include_linux and not linux_playback_dir.is_dir():
+                linux_url = self.resolve_linux_support_url(version)
+                if linux_url:
+                    linux_exe = self.cache_mgr.cache_dir / f"Unity-Linux-{version}.exe"
+                    if not linux_exe.is_file() or not self.is_archive_valid(linux_exe):
+                        console.print(f"[bold cyan]Downloading Linux Build Support (Mono) for Unity {version}...[/bold cyan]")
+                        self._download_file(linux_url, linux_exe)
+                    console.print("[bold cyan]Installing Linux Build Support Module...[/bold cyan]")
+                    subprocess.run([str(linux_exe), "/S", f"/D={target_dir}"], check=True)
 
             if editor_bin.is_file():
                 console.print(f"[bold green]Unity {version} configured successfully![/bold green]")

@@ -73,13 +73,24 @@ def scan(game_dir: Path) -> None:
         raise click.Abort()
 
 
-def ensure_unity_editor(target_version: UnityVersion, target_desc: str, include_android: bool = False) -> Path:
+def ensure_unity_editor(
+    target_version: UnityVersion,
+    target_desc: str,
+    include_android: bool = False,
+    include_linux: bool = False,
+) -> Path:
     """Resolve, install, or switch Unity Editor version with user confirmation."""
     from .toolchain.unity_manager import UnityManager
     from .toolchain.hub_bridge import UnityHubBridge
 
     exact_editor = UnityHubBridge.find_exact_editor(target_version)
     if exact_editor:
+        if include_linux:
+            linux_support = exact_editor.parent / "Data" / "PlaybackEngines" / "LinuxStandaloneSupport"
+            if not linux_support.is_dir():
+                console.print(f"[yellow]Unity {target_version} is missing Linux Build Support (Mono) module.[/yellow]")
+                if click.confirm("Download and install Linux Build Support module now?", default=True):
+                    return UnityManager().install_editor(target_version, include_linux=True)
         console.print(f"[bold green]✓ Found matching Unity Editor ({target_version}) at: {exact_editor}[/bold green]")
         return exact_editor
 
@@ -106,7 +117,11 @@ def ensure_unity_editor(target_version: UnityVersion, target_desc: str, include_
         )
         if install_new:
             unity_mgr = UnityManager()
-            return unity_mgr.install_editor(target_version, include_android=include_android)
+            return unity_mgr.install_editor(
+                target_version,
+                include_android=include_android,
+                include_linux=include_linux,
+            )
         else:
             if uninstall_old:
                 console.print(f"[bold red]An installed Unity Editor is required to compile the {target_desc}.[/bold red]")
@@ -123,7 +138,11 @@ def ensure_unity_editor(target_version: UnityVersion, target_desc: str, include_
         console.print(f"[bold red]An installed Unity Editor is required to compile the {target_desc}.[/bold red]")
         raise click.Abort()
     unity_mgr = UnityManager()
-    return unity_mgr.install_editor(target_version, include_android=include_android)
+    return unity_mgr.install_editor(
+        target_version,
+        include_android=include_android,
+        include_linux=include_linux,
+    )
 
 
 @main.command()
@@ -183,7 +202,12 @@ def port(game_dir: Path, target: str, output: Path | None, force_decompile: bool
             console.print("[bold red]Cannot compile native Linux build: Unity engine version is unknown.[/bold red]")
             return
 
-        editor_path = ensure_unity_editor(report.unity_version, "native Linux build", include_android=False)
+        editor_path = ensure_unity_editor(
+            report.unity_version,
+            "native Linux build",
+            include_android=False,
+            include_linux=(sys.platform == "win32"),
+        )
 
         if not UnityLicenseManager.ensure_valid_license(editor_path, console):
             console.print("[bold red]Valid Unity license is required to proceed.[/bold red]")

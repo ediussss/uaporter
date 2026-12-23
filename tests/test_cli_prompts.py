@@ -25,7 +25,7 @@ def test_ensure_unity_editor_prompt_uninstall_and_install():
         res = ensure_unity_editor(UnityVersion(2019, 3, 0, "f6"), "test")
         assert res == Path("/home/edi/.uaporter/unity/2019.3.0f6/Editor/Unity")
         mock_uninstall.assert_called_once_with("2019.2.6f1")
-        mock_install.assert_called_once_with(UnityVersion(2019, 3, 0, "f6"), include_android=False)
+        mock_install.assert_called_once_with(UnityVersion(2019, 3, 0, "f6"), include_android=False, include_linux=False)
         assert mock_confirm.call_count == 2
 
 

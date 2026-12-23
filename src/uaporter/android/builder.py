@@ -126,8 +126,25 @@ def _verify_build_success(
     return False
 
 
-def _read_build_diagnostics(log_file_path: Path, limit: int = 8) -> str:
-    """Return the most useful compiler/build error lines from a Unity log."""
+_DIAGNOSTIC_MARKERS = (
+    "error CS",
+    "Shader error",
+    "Build Failed",
+    "BUILD FAILED",
+    "Scripts have compiler errors",
+    "DllNotFoundException",
+    "ArgumentException:",
+    "is referenced by",
+    "could not be found",
+    "not supported on this platform",
+    "Gradle build failed",
+    "Android SDK",
+    "NDK",
+)
+
+
+def _read_build_diagnostics(log_file_path: Path, limit: int = 12) -> str:
+    """Return the most useful compiler, shader, or build error lines from a Unity log."""
     if not log_file_path.is_file():
         return ""
     try:
@@ -138,11 +155,11 @@ def _read_build_diagnostics(log_file_path: Path, limit: int = 8) -> str:
     diagnostics = [
         line.strip()
         for line in lines
-        if any(marker in line for marker in ("error CS", "Build Failed", "Scripts have compiler errors"))
+        if any(marker in line for marker in _DIAGNOSTIC_MARKERS)
     ]
     if not diagnostics:
         return ""
-    return " Compiler diagnostics: " + " | ".join(diagnostics[-limit:])
+    return " Build diagnostics: " + " | ".join(diagnostics[-limit:])
 
 
 def _clean_stale_locks(project_path: Path) -> None:
@@ -314,6 +331,42 @@ def _self_heal_compile_errors(log_file_path: Path, project_path: Path, original_
             except Exception:
                 pass
 
+    # 9. Other commonly referenced UPM packages missing from manifest.json
+    known_missing_pkgs = {
+        "Unity.InputSystem": ("com.unity.inputsystem", "1.7.0"),
+        "Unity.Burst": ("com.unity.burst", "1.8.12"),
+        "Unity.Mathematics": ("com.unity.mathematics", "1.2.6"),
+        "Unity.Collections": ("com.unity.collections", "2.1.4"),
+        "Unity.AI.Navigation": ("com.unity.ai.navigation", "1.1.5"),
+        "Unity.Addressables": ("com.unity.addressables", "1.21.19"),
+        "Cinemachine": ("com.unity.cinemachine", "2.9.7"),
+    }
+    missing_pkg_hits = [
+        (asm, pkg_id, pkg_ver)
+        for asm, (pkg_id, pkg_ver) in known_missing_pkgs.items()
+        if asm in log and ("is referenced by" in log or "could not be found" in log or f"'{asm}'" in log)
+    ]
+    if missing_pkg_hits:
+        manifest_file = project_path / "Packages" / "manifest.json"
+        if manifest_file.is_file():
+            try:
+                import json
+                data = json.loads(manifest_file.read_text(encoding="utf-8"))
+                deps = data.get("dependencies", {})
+                added_any = False
+                for asm, pkg_id, pkg_ver in missing_pkg_hits:
+                    if pkg_id not in deps:
+                        deps[pkg_id] = pkg_ver
+                        remedies.append(f"Added {pkg_id}@{pkg_ver} for missing assembly '{asm}'")
+                        added_any = True
+                if added_any:
+                    manifest_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                    (project_path / "Packages" / "packages-lock.json").unlink(missing_ok=True)
+                    from .project_patcher import clean_duplicate_package_assemblies
+                    remedies.extend(clean_duplicate_package_assemblies(project_path))
+            except Exception:
+                pass
+
     return remedies
 
 
@@ -424,8 +477,8 @@ def run_headless_build(
                 raise UnityBuildError(f"Injected editor C# script failed compilation:\n{_ed_res.summary()}")
     except UnityBuildError:
         raise
-    except Exception:
-        pass
+    except Exception as _pf_exc:
+        console.print(f"[dim]Pre-flight C# check skipped: {_pf_exc}[/dim]")
 
     cmd = [
         str(unity_editor_path),
@@ -530,8 +583,8 @@ def run_headless_linux_build(
                 raise UnityBuildError(f"Injected editor C# script failed compilation:\n{_ed_res.summary()}")
     except UnityBuildError:
         raise
-    except Exception:
-        pass
+    except Exception as _pf_exc:
+        console.print(f"[dim]Pre-flight C# check skipped: {_pf_exc}[/dim]")
 
     # Collect plugin names from original game and project
     from ..desktop.stubs.stub_manager import StubManager
