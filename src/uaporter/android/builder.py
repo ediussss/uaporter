@@ -345,7 +345,8 @@ def _self_heal_compile_errors(log_file_path: Path, project_path: Path, original_
     missing_pkg_hits = [
         (asm, pkg_id, pkg_ver)
         for asm, (pkg_id, pkg_ver) in known_missing_pkgs.items()
-        if asm in log and ("is referenced by" in log or "could not be found" in log or f"'{asm}'" in log)
+        if re.search(rf"The Assembly {re.escape(asm)} (?:is referenced by|could not be found)", log)
+        or re.search(rf"error CS0246: The type or namespace name '{re.escape(asm)}(?:'|\.)", log)
     ]
     if missing_pkg_hits:
         manifest_file = project_path / "Packages" / "manifest.json"

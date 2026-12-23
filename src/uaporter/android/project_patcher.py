@@ -4753,10 +4753,15 @@ def fix_common_cs_syntax_errors(project_path: Path) -> list[str]:
 
         # Recover a missing closing parenthesis in simple control statements,
         # another common consequence of truncated decompiler output.
+        # Skip multiline headers/lambdas that clearly continue on the next line.
         repaired_lines: list[str] = []
         for line in content.splitlines(keepends=True):
             if re.search(r"\b(if|for|while|switch)\s*\(", line):
                 code = line.split("//", 1)[0]
+                stripped_code = code.rstrip()
+                if stripped_code.endswith(("=>", ",", "(", "&&", "||", "+", "-", "*", "/", "?", ":", "=", "&", "|")):
+                    repaired_lines.append(line)
+                    continue
                 missing = code.count("(") - code.count(")")
                 if missing > 0:
                     newline = "\n" if line.endswith("\n") else ""
