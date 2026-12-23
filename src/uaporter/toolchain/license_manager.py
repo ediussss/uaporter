@@ -157,8 +157,20 @@ class UnityLicenseManager:
                         if not retry:
                             break
 
-        # Step 1: Generate .alf as alternative
-        c.print("\n[cyan]Alternative: Offline license activation file (.alf)...[/cyan]")
+        # Step 1: Warn clearly — Unity removed manual .alf/.ulf activation for free Personal licenses.
+        c.print(
+            "\n[bold yellow]Note:[/bold yellow] Unity no longer supports manual `.alf` → `.ulf` activation "
+            "for free [bold]Personal[/bold] licenses."
+        )
+        c.print(
+            "For a free Personal license, install [bold cyan]Unity Hub[/bold cyan] "
+            "([link=https://unity.com/download]https://unity.com/download[/link]), sign in, and activate "
+            "under [bold]Preferences → Licenses → Add → Get a free Personal license[/bold].\n"
+        )
+        if not click.confirm("Do you have a paid Unity Pro/Enterprise license and want to generate a manual .alf file?", default=False):
+            return False
+
+        c.print("\n[cyan]Generating offline license activation file (.alf)...[/cyan]")
         alf_dir = Path.home() / ".uaporter" / "license"
         alf_path = UnityLicenseManager.create_activation_file(unity_editor_path, alf_dir)
         if not alf_path:
