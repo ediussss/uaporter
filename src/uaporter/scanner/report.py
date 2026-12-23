@@ -51,7 +51,13 @@ def scan_game_directory(game_path: Path) -> ScanReport:
     if backend == Backend.UNKNOWN:
         warnings.append("Scripting backend could not be conclusively determined.")
     elif backend == Backend.IL2CPP:
-        warnings.append("Game uses IL2CPP backend. Android decompilation is not supported (Desktop only).")
+        if shader_platforms and not (shader_platforms & LINUX_SUPPORTED_SHADER_PLATFORMS):
+            warnings.append(
+                "Game uses IL2CPP backend with non-Linux shaders. Full Unity rebuilds cannot recover "
+                "IL2CPP C# method bodies; only builds that already ship native Linux binaries/shaders swap cleanly."
+            )
+        else:
+            warnings.append("Game uses IL2CPP backend. Android decompilation is not supported (Desktop only).")
 
     if shader_platforms and not (shader_platforms & LINUX_SUPPORTED_SHADER_PLATFORMS):
         warnings.append(

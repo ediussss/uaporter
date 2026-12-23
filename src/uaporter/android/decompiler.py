@@ -66,6 +66,8 @@ def decompile_game(
                     detail += f" Details: {ripper.last_error_summary}"
                 if getattr(ripper, "last_log_path", None):
                     detail += f" (log: {ripper.last_log_path})"
+                if getattr(ripper, "backend_mode", "") == "web_api":
+                    detail += " Tip: for very old Unity 5.x-2018 games, retry with --legacy-ripper."
                 raise DecompilationError(f"AssetRipper failed to extract Unity project.{detail}")
             # Create Assets directory if empty extraction
             assets_dir.mkdir(parents=True, exist_ok=True)

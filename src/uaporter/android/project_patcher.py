@@ -2896,13 +2896,17 @@ def sanitize_win32_pinvoke_calls(project_path: Path) -> list[str]:
         return patches
 
     win32_regex = re.compile(
-        r'\[\s*DllImport\s*\(\s*"(user32(\.dll)?|kernel32(\.dll)?|shell32(\.dll)?|gdi32(\.dll)?|ntdll(\.dll)?)"',
+        r'\[\s*DllImport\s*\(\s*"(user32|kernel32|shell32|gdi32|ntdll|advapi32|ole32|winmm|ws2_32|dinput8|xinput1_3|xinput1_4|xinput9_1_0|shlwapi|dwmapi)(\.dll)?"',
         re.IGNORECASE
     )
 
     platform_guard = (
         "\n\t\tif (UnityEngine.Application.platform != UnityEngine.RuntimePlatform.WindowsPlayer "
         "&& UnityEngine.Application.platform != UnityEngine.RuntimePlatform.WindowsEditor) { return; }\n"
+    )
+    lifecycle_re = re.compile(
+        r'(void\s+(?:Awake|Start|OnEnable|OnDestroy|OnApplicationQuit)\s*\(\s*\)\s*\{)'
+        r'(?!\s*if\s*\(\s*UnityEngine\.Application\.platform\s*!=\s*UnityEngine\.RuntimePlatform\.WindowsPlayer)'
     )
 
     for cs_file in assets_dir.rglob("*.cs"):
@@ -2912,15 +2916,9 @@ def sanitize_win32_pinvoke_calls(project_path: Path) -> list[str]:
             content = cs_file.read_text(encoding="utf-8")
             if not win32_regex.search(content):
                 continue
-            if "RuntimePlatform.WindowsPlayer" in content:
-                continue
 
             orig = content
-            content = re.sub(
-                r'(void\s+(?:Awake|Start)\s*\(\s*\)\s*\{)',
-                r'\g<1>' + platform_guard,
-                content
-            )
+            content = lifecycle_re.sub(r'\g<1>' + platform_guard, content)
 
             if content != orig:
                 cs_file.write_text(content, encoding="utf-8")

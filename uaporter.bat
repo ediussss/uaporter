@@ -10,7 +10,7 @@ if not exist "%VENV_PYTHON%" (
     echo [UAPorter] First run detected: Initializing environment and dependencies...
     python -m venv "%VENV_DIR%"
     "%VENV_DIR%\Scripts\pip.exe" install --quiet --upgrade pip
-    "%VENV_DIR%\Scripts\pip.exe" install --quiet -e "%SCRIPT_DIR%"
+    "%VENV_DIR%\Scripts\pip.exe" install --quiet -e "%SCRIPT_DIR%."
     echo [UAPorter] Ready!
 )
 

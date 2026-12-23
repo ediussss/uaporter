@@ -367,6 +367,28 @@ def _self_heal_compile_errors(log_file_path: Path, project_path: Path, original_
             except Exception:
                 pass
 
+    # 10. Nullable reference annotations outside #nullable context (CS8632)
+    if "error CS8632" in log:
+        cs8632_files: set[str] = set()
+        for m in re.finditer(r"([^\r\n:(]+\.cs)\(\d+,\d+\):\s*error CS8632", log):
+            cs8632_files.add(m.group(1).strip())
+        for rel_or_abs in sorted(cs8632_files):
+            cs_path = Path(rel_or_abs)
+            if not cs_path.is_absolute():
+                cs_path = project_path / rel_or_abs
+            if not cs_path.is_file():
+                continue
+            try:
+                text = cs_path.read_text(encoding="utf-8")
+                if text.lstrip("\ufeff").startswith("#nullable"):
+                    continue
+                bom = "\ufeff" if text.startswith("\ufeff") else ""
+                body = text[len(bom):]
+                cs_path.write_text(f"{bom}#nullable enable\n{body}", encoding="utf-8")
+                remedies.append(f"Enabled #nullable context in {cs_path.name} (CS8632)")
+            except OSError:
+                continue
+
     return remedies
 
 

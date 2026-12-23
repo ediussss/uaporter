@@ -128,6 +128,20 @@ class UnityHubBridge:
         extra_dirs, extra_editors = UnityHubBridge._discover_hub_config_editors(system, bin_name)
         search_dirs.extend(extra_dirs)
 
+        # Also honor user-configured custom_unity_path from ~/.uaporter/config.yaml
+        try:
+            from ..core.config import UserConfig
+            custom = UserConfig.load().custom_unity_path.strip()
+            if custom:
+                cp = Path(custom)
+                if cp.is_file() and cp.name.lower() == bin_name.lower():
+                    ver_guess = cp.parents[1].name if len(cp.parents) >= 2 else cp.parent.name
+                    extra_editors.append((ver_guess, cp))
+                elif cp.is_dir():
+                    search_dirs.append(cp)
+        except Exception:
+            pass
+
         from .unity_manager import UnityManager
 
         def _register(ver_name: str, editor_bin: Path) -> None:

@@ -150,7 +150,16 @@ def ensure_unity_editor(
 @click.option("--target", "-t", type=click.Choice(["linux", "android"], case_sensitive=False), default="linux", help="Target platform to port to.")
 @click.option("--output", "-o", type=click.Path(file_okay=False, path_type=Path), default=None, help="Output destination folder.")
 @click.option("--force-decompile", is_flag=True, default=False, help="Force re-decompilation with AssetRipper even if project exists.")
-def port(game_dir: Path, target: str, output: Path | None, force_decompile: bool = False) -> None:
+@click.option("--legacy-ripper", is_flag=True, default=False, help="Use legacy AssetRipper 0.3.4.0 CLI (useful fallback for Unity 5.x-2018).")
+@click.option("--skip-sign", is_flag=True, default=False, help="Skip debug APK signing (Android target only).")
+def port(
+    game_dir: Path,
+    target: str,
+    output: Path | None,
+    force_decompile: bool = False,
+    legacy_ripper: bool = False,
+    skip_sign: bool = False,
+) -> None:
     """Port a game to the target platform."""
     report = scan_game_directory(game_dir)
     print_scan_report(report, console)
@@ -215,7 +224,15 @@ def port(game_dir: Path, target: str, output: Path | None, force_decompile: bool
 
         console.print(f"[bold cyan]Starting project decompilation & preparation -> {output}[/bold cyan]")
         from .android.decompiler import decompile_game
-        project_dir = decompile_game(report, output, is_android=False, force_decompile=force_decompile)
+        from .toolchain.assetripper import AssetRipperManager
+        ripper_mgr = AssetRipperManager(legacy=True) if legacy_ripper else None
+        project_dir = decompile_game(
+            report,
+            output,
+            ripper_mgr=ripper_mgr,
+            is_android=False,
+            force_decompile=force_decompile,
+        )
         console.print(f"[bold green]Unity project ready at: {project_dir}[/bold green]")
 
         from .android.builder import run_headless_linux_build
@@ -262,7 +279,15 @@ def port(game_dir: Path, target: str, output: Path | None, force_decompile: bool
 
         console.print(f"[bold cyan]Starting Android project decompilation & preparation -> {output}[/bold cyan]")
         from .android.decompiler import decompile_game
-        project_dir = decompile_game(report, output, is_android=True, force_decompile=force_decompile)
+        from .toolchain.assetripper import AssetRipperManager
+        ripper_mgr = AssetRipperManager(legacy=True) if legacy_ripper else None
+        project_dir = decompile_game(
+            report,
+            output,
+            ripper_mgr=ripper_mgr,
+            is_android=True,
+            force_decompile=force_decompile,
+        )
         console.print(f"[bold green]Unity project ready with touch controls at: {project_dir}[/bold green]")
 
         from .android.builder import run_headless_build
@@ -280,15 +305,18 @@ def port(game_dir: Path, target: str, output: Path | None, force_decompile: bool
         )
 
         # Sign APK with debug keystore
-        cache_mgr = CacheManager()
-        keystore_path = cache_mgr.root_dir / "debug.keystore"
-        try:
-            console.print("[cyan]Signing APK with debug keystore...[/cyan]")
-            ensure_debug_keystore(keystore_path)
-            sign_apk(apk_dest, keystore_path)
-            console.print(f"[bold green]✓ Signed APK ready for sideloading: {apk_dest}[/bold green]")
-        except Exception as e:
-            console.print(f"[yellow]Note on signing: {e}. Unsigned APK is at {apk_dest}[/yellow]")
+        if skip_sign:
+            console.print(f"[cyan]Skipping APK signing (--skip-sign). Unsigned APK is at {apk_dest}[/cyan]")
+        else:
+            cache_mgr = CacheManager()
+            keystore_path = cache_mgr.root_dir / "debug.keystore"
+            try:
+                console.print("[cyan]Signing APK with debug keystore...[/cyan]")
+                ensure_debug_keystore(keystore_path)
+                sign_apk(apk_dest, keystore_path)
+                console.print(f"[bold green]✓ Signed APK ready for sideloading: {apk_dest}[/bold green]")
+            except Exception as e:
+                console.print(f"[yellow]Note on signing: {e}. Unsigned APK is at {apk_dest}[/yellow]")
 
 
 
@@ -346,8 +374,14 @@ def doctor(repair: bool) -> None:
     in_venv = hasattr(sys, "real_prefix") or (hasattr(sys, "base_prefix") and sys.base_prefix != sys.prefix)
     sys_table.add_row("Python VirtualEnv", "[green]Active ✅[/green]" if in_venv else "[yellow]System Python ⚠️[/yellow]", sys.prefix)
 
-    # Java 17
+    # Java 17 (PATH, JAVA_HOME, or Unity-bundled OpenJDK)
+    from .android.signer import find_embedded_android_paths
+    embedded_jdk, embedded_sdk = find_embedded_android_paths()
     java_bin = shutil.which("java")
+    if not java_bin and embedded_jdk:
+        cand_java = embedded_jdk / "bin" / ("java.exe" if sys.platform == "win32" else "java")
+        if cand_java.is_file():
+            java_bin = str(cand_java)
     if java_bin:
         try:
             res = subprocess.run([java_bin, "-version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
@@ -356,15 +390,15 @@ def doctor(repair: bool) -> None:
         except Exception:
             sys_table.add_row("OpenJDK / Java", "[yellow]Error checking[/yellow]", java_bin)
     else:
-        sys_table.add_row("OpenJDK / Java", "[red]Missing ❌[/red]", "Install OpenJDK 17 or configure JAVA_HOME")
+        sys_table.add_row("OpenJDK / Java", "[red]Missing ❌[/red]", "Install OpenJDK 17, configure JAVA_HOME, or install Unity Android Build Support")
 
-    # Android SDK
+    # Android SDK (env, Unity-bundled SDK, or OS default)
     default_sdk = (
         Path(os.environ.get("LOCALAPPDATA", "")) / "Android" / "Sdk"
         if sys.platform == "win32"
         else Path.home() / ".local" / "share" / "android-toolchain" / "android-sdk"
     )
-    android_sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or str(default_sdk)
+    android_sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or (str(embedded_sdk) if embedded_sdk else str(default_sdk))
     sdk_path = Path(android_sdk)
     if sdk_path.is_dir() and (sdk_path / "platform-tools").is_dir():
         sys_table.add_row("Android SDK", "[green]Configured ✅[/green]", str(sdk_path))
@@ -374,11 +408,38 @@ def doctor(repair: bool) -> None:
     # AssetRipper
     from .toolchain.assetripper import AssetRipperManager
     cache_mgr = CacheManager()
-    ripper_bin = AssetRipperManager(cache_mgr).binary_path
+    ripper_mgr = AssetRipperManager(cache_mgr)
+    ripper_bin = ripper_mgr.binary_path
     if ripper_bin.is_file():
-        sys_table.add_row("AssetRipper", "[green]Installed ✅[/green]", str(ripper_bin))
+        sys_table.add_row("AssetRipper", "[green]Installed ✅[/green]", f"{ripper_bin} ({ripper_mgr.backend_mode})")
     else:
-        sys_table.add_row("AssetRipper", "[yellow]Will download on demand[/yellow]", str(ripper_bin))
+        sys_table.add_row("AssetRipper", "[yellow]Will download on demand[/yellow]", f"{ripper_bin} ({ripper_mgr.backend_mode})")
+
+    # Unity License file
+    from .toolchain.license_manager import UnityLicenseManager
+    lic_file = UnityLicenseManager.get_system_license_file()
+    if lic_file:
+        sys_table.add_row("Unity License", "[green]Detected ✅[/green]", str(lic_file))
+    else:
+        sys_table.add_row("Unity License", "[yellow]Not detected[/yellow]", "Activate a free Personal license in Unity Hub")
+
+    # Disk space check
+    try:
+        free_gb = shutil.disk_usage(Path.home()).free / (1024 ** 3)
+        disk_status = "[green]Healthy ✅[/green]" if free_gb >= 10.0 else "[yellow]Low ⚠️[/yellow]"
+        sys_table.add_row("Free Disk Space", disk_status, f"{free_gb:.1f} GB available at {Path.home()}")
+    except OSError:
+        pass
+
+    # Linux archive helpers for .pkg Android modules
+    if sys.platform != "win32":
+        has_7z = bool(shutil.which("7z") or shutil.which("7zz"))
+        has_bsdtar = bool(shutil.which("bsdtar"))
+        if has_7z and has_bsdtar:
+            sys_table.add_row("PKG Tools (7z/bsdtar)", "[green]Installed ✅[/green]", "Ready for Linux Android .pkg extraction")
+        else:
+            missing_t = [n for n, ok in (("7z", has_7z), ("bsdtar", has_bsdtar)) if not ok]
+            sys_table.add_row("PKG Tools (7z/bsdtar)", "[yellow]Missing ⚠️[/yellow]", f"Missing {', '.join(missing_t)} (p7zip-full / libarchive-tools)")
 
     console.print(sys_table)
     console.print()
@@ -412,18 +473,23 @@ def doctor(repair: bool) -> None:
                 editor_table.add_row(ver_dir.name, str(editor_bin), "[red]Corrupted ❌[/red]", reason)
                 corrupted_managed.append((ver_dir.name, editor_bin, reason))
 
-    # Check Unity Hub editors
-    hub_editors_dir = Path.home() / "Unity" / "Hub" / "Editor"
-    if hub_editors_dir.is_dir():
-        for ver_dir in sorted(hub_editors_dir.iterdir()):
-            if not ver_dir.is_dir():
-                continue
-            bin_name = "Unity.exe" if sys.platform == "win32" else "Unity"
-            editor_bin = ver_dir / "Editor" / bin_name
-            if editor_bin.is_file():
-                ok, reason = unity_mgr.verify_binary_integrity(editor_bin)
-                status = "[green]Intact ✅ (Hub)[/green]" if ok else f"[red]Corrupted ❌ ({reason})[/red]"
-                editor_table.add_row(ver_dir.name, str(editor_bin), status, "Managed by Unity Hub")
+    # Check Unity Hub & custom-drive editors (skip ones already listed under managed ~/.uaporter/unity)
+    from .toolchain.hub_bridge import UnityHubBridge
+    seen_editor_paths: set[Path] = set()
+    if unity_mgr.editors_dir.is_dir():
+        for ver_dir in unity_mgr.editors_dir.iterdir():
+            if ver_dir.is_dir():
+                bin_name = "Unity.exe" if sys.platform == "win32" else "Unity"
+                p = ver_dir / "Editor" / bin_name
+                if p.is_file():
+                    seen_editor_paths.add(p.resolve())
+
+    for hub_ver, editor_bin in UnityHubBridge.get_installed_editors():
+        if editor_bin.resolve() in seen_editor_paths:
+            continue
+        ok, reason = unity_mgr.verify_binary_integrity(editor_bin)
+        status = "[green]Intact ✅ (Hub)[/green]" if ok else f"[red]Corrupted ❌ ({reason})[/red]"
+        editor_table.add_row(hub_ver, str(editor_bin), status, "Managed by Unity Hub / Custom")
 
     console.print(editor_table)
     console.print()
