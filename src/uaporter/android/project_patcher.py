@@ -1578,6 +1578,7 @@ def restore_postprocessing_shaders(project_path: Path) -> list[str]:
     and can corrupt the entire final frame. Package sources are preferred from
     the project cache, then Unity's global package cache.
     """
+    import os
     import re
     import tarfile
 
@@ -1590,6 +1591,9 @@ def restore_postprocessing_shaders(project_path: Path) -> list[str]:
         project_path / "Library" / "PackageCache",
         Path.home() / ".config" / "unity3d" / "cache" / "packages" / "packages.unity.com",
     ]
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        package_roots.append(Path(local_app_data) / "Unity" / "cache" / "packages" / "packages.unity.com")
     bundled_package = (
         Path.home()
         / ".uaporter"
@@ -1629,9 +1633,6 @@ def restore_postprocessing_shaders(project_path: Path) -> list[str]:
         package_shader_dirs.sort(
             key=lambda path: 0 if "com.unity.postprocessing@2.1.3" in str(path) else 1
         )
-
-    if not package_shader_dirs:
-        return patches
 
     authentic_by_name: dict[str, Path] = {}
     for shader_dir in package_shader_dirs:

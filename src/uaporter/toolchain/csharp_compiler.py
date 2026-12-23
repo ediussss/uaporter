@@ -151,25 +151,36 @@ class UnityCSharpCompiler:
     @classmethod
     def _locate_compiler_cmd(cls, data_dir: Path) -> list[str] | None:
         """Find executable compiler command (mono + csc.exe, dotnet + csc.dll, or csc)."""
-        # 1. MonoBleedingEdge mono + Roslyn csc.exe (most reliable on Linux, no libssl dependency)
-        mono_bin = data_dir / "MonoBleedingEdge" / "bin" / "mono"
-        if mono_bin.is_file():
-            csc_candidates = list(data_dir.glob("MonoBleedingEdge/**/Roslyn/csc.exe"))
-            if not csc_candidates:
-                csc_candidates = list(data_dir.glob("MonoBleedingEdge/**/csc.exe"))
-            if csc_candidates:
-                return [str(mono_bin), str(csc_candidates[0])]
+        import platform
+
+        is_win = platform.system() == "Windows"
+        mono_names = ("mono.exe", "mono") if is_win else ("mono",)
+        dotnet_names = ("dotnet.exe", "dotnet") if is_win else ("dotnet",)
+
+        # 1. MonoBleedingEdge mono + Roslyn csc.exe (most reliable, no libssl dependency)
+        for mono_name in mono_names:
+            mono_bin = data_dir / "MonoBleedingEdge" / "bin" / mono_name
+            if mono_bin.is_file():
+                csc_candidates = list(data_dir.glob("MonoBleedingEdge/**/Roslyn/csc.exe"))
+                if not csc_candidates:
+                    csc_candidates = list(data_dir.glob("MonoBleedingEdge/**/csc.exe"))
+                if csc_candidates:
+                    return [str(mono_bin), str(csc_candidates[0])]
 
         # 2. NetCore or DotNetSdk dotnet + csc.dll
-        dotnets = list(data_dir.glob("NetCore/**/dotnet")) + list(data_dir.glob("DotNetSdk/**/dotnet"))
+        dotnets = []
+        for dn_name in dotnet_names:
+            dotnets.extend(data_dir.glob(f"NetCore/**/{dn_name}"))
+            dotnets.extend(data_dir.glob(f"DotNetSdk/**/{dn_name}"))
         csc_dlls = list(data_dir.glob("**/Roslyn/**/csc.dll"))
         if dotnets and csc_dlls:
             return [str(dotnets[0]), str(csc_dlls[0])]
 
         # 3. Native Roslyn csc executable
-        csc_bin = data_dir / "Tools" / "Roslyn" / "csc"
-        if csc_bin.is_file():
-            return [str(csc_bin)]
+        for csc_name in (("csc.exe", "csc") if is_win else ("csc",)):
+            csc_bin = data_dir / "Tools" / "Roslyn" / csc_name
+            if csc_bin.is_file():
+                return [str(csc_bin)]
 
         # 4. Fallback to system csc or dotnet if available
         sys_csc = shutil.which("csc")
@@ -219,7 +230,9 @@ class UnityCSharpCompiler:
         if is_android:
             defines.append("UNITY_ANDROID")
         else:
-            defines.extend(["UNITY_STANDALONE", "UNITY_STANDALONE_LINUX", "UNITY_64"])
+            import platform
+            standalone_sym = "UNITY_STANDALONE_WIN" if platform.system() == "Windows" else "UNITY_STANDALONE_LINUX"
+            defines.extend(["UNITY_STANDALONE", standalone_sym, "UNITY_64"])
 
         if is_editor:
             defines.append("UNITY_EDITOR")

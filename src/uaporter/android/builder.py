@@ -148,6 +148,8 @@ def _read_build_diagnostics(log_file_path: Path, limit: int = 8) -> str:
 def _clean_stale_locks(project_path: Path) -> None:
     """Clean up stale lockfiles and orphaned temporary sockets from previous aborted runs."""
     import glob
+    import sys
+
     lock = project_path / "Temp" / "UnityLockfile"
     if lock.exists():
         try:
@@ -155,11 +157,12 @@ def _clean_stale_locks(project_path: Path) -> None:
         except OSError:
             pass
 
-    for sock in glob.glob("/tmp/Y9t*"):
-        try:
-            Path(sock).unlink(missing_ok=True)
-        except OSError:
-            pass
+    if sys.platform != "win32":
+        for sock in glob.glob("/tmp/Y9t*"):
+            try:
+                Path(sock).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 MAX_BUILD_ATTEMPTS = 3

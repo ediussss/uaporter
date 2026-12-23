@@ -107,11 +107,12 @@ def test_hub_bridge_filters_corrupted_editor(tmp_path: Path):
     valid_editor = hub_dir / "2019.4.40f1" / "Editor" / "Unity"
     _create_mock_elf64(valid_editor, expected_size=500, actual_size=500)
 
-    with patch.object(Path, "home", return_value=tmp_path):
-        editors = UnityHubBridge.get_installed_editors()
-        versions = [v for v, p in editors]
-        assert "2021.3.8f1" not in versions
-        assert "2019.4.40f1" in versions
+    with patch("platform.system", return_value="Linux"):
+        with patch.object(Path, "home", return_value=tmp_path):
+            editors = UnityHubBridge.get_installed_editors()
+            versions = [v for v, p in editors]
+            assert "2021.3.8f1" not in versions
+            assert "2019.4.40f1" in versions
 
 
 def test_archive_validity_check(tmp_path: Path):

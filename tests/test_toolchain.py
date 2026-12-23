@@ -79,7 +79,8 @@ def test_patch_bee_backend(tmp_path: Path):
     bee_backend.write_bytes(b"\x7fELFfakebinarycontent")
 
     # First patch: should rename bee_backend to bee_backend_real and create wrapper script
-    UnityManager.patch_bee_backend(editor_path)
+    with patch("platform.system", return_value="Linux"):
+        UnityManager.patch_bee_backend(editor_path)
 
     bee_real = data_dir / "bee_backend_real"
     assert bee_real.is_file()
@@ -90,7 +91,8 @@ def test_patch_bee_backend(tmp_path: Path):
     assert "--stdin-canary" in content
 
     # Second patch: idempotent, should not re-wrap
-    UnityManager.patch_bee_backend(editor_path)
+    with patch("platform.system", return_value="Linux"):
+        UnityManager.patch_bee_backend(editor_path)
     assert bee_real.read_bytes() == b"\x7fELFfakebinarycontent"
 
 

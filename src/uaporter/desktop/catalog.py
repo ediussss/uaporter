@@ -4,10 +4,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import json
+import platform
 import httpx
 from ..core.models import UnityVersion
 
 UNITY_RELEASES_URL = "https://public-cdn.cloud.unity3d.com/hub/prod/releases-linux.json"
+UNITY_RELEASES_URL_WINDOWS = "https://public-cdn.cloud.unity3d.com/hub/prod/releases-win32.json"
 OFFICIAL_ARCHIVE_URL = "https://unity.com/releases/editor/archive"
 
 
@@ -21,7 +23,7 @@ class UnityReleaseInfo:
 
 
 class UnityPlayerCatalog:
-    """Manages discovery and resolution of Unity Linux Standalone player binaries."""
+    """Manages discovery and resolution of Unity Editor and player binaries."""
 
     def __init__(self, cache_dir: Path | None = None):
         self.cache_dir = cache_dir or (Path.home() / ".uaporter" / "cache")
@@ -29,10 +31,17 @@ class UnityPlayerCatalog:
         self.catalog_cache_file = self.cache_dir / "unity_releases_linux.json"
 
     def fetch_catalog(self, force_refresh: bool = False) -> dict:
-        """Fetch the Unity Linux release JSON from Unity CDN or cache."""
-        if not force_refresh and self.catalog_cache_file.is_file():
+        """Fetch the Unity release JSON for the host platform from Unity CDN or cache."""
+        is_windows = platform.system() == "Windows"
+        releases_url = UNITY_RELEASES_URL_WINDOWS if is_windows else UNITY_RELEASES_URL
+        cache_file = (
+            self.cache_dir / "unity_releases_windows.json"
+            if is_windows
+            else self.catalog_cache_file
+        )
+        if not force_refresh and cache_file.is_file():
             try:
-                with open(self.catalog_cache_file, "r", encoding="utf-8") as f:
+                with open(cache_file, "r", encoding="utf-8") as f:
                     return json.load(f)
             except Exception:
                 pass
@@ -40,10 +49,10 @@ class UnityPlayerCatalog:
         # 1. Try official releases API
         try:
             with httpx.Client(timeout=15.0) as client:
-                resp = client.get(UNITY_RELEASES_URL)
+                resp = client.get(releases_url)
                 if resp.status_code == 200:
                     data = resp.json()
-                    with open(self.catalog_cache_file, "w", encoding="utf-8") as f:
+                    with open(cache_file, "w", encoding="utf-8") as f:
                         json.dump(data, f, indent=2)
                     return data
         except Exception:
@@ -59,13 +68,17 @@ class UnityPlayerCatalog:
                     matches = re.findall(r"unityhub://([0-9a-zA-Z._-]+)/([0-9a-f]{12})", resp.text)
                     releases = []
                     for v_str, h_str in matches:
+                        if is_windows:
+                            dl_url = f"https://download.unity3d.com/download_unity/{h_str}/Windows64EditorInstaller/UnitySetup64-{v_str}.exe"
+                        else:
+                            dl_url = f"https://download.unity3d.com/download_unity/{h_str}/LinuxEditorInstaller/Unity.tar.xz"
                         releases.append({
                             "version": v_str,
-                            "downloadUrl": f"https://download.unity3d.com/download_unity/{h_str}/LinuxEditorInstaller/Unity.tar.xz",
+                            "downloadUrl": dl_url,
                             "changeset": h_str
                         })
                     data = {"official": releases}
-                    with open(self.catalog_cache_file, "w", encoding="utf-8") as f:
+                    with open(cache_file, "w", encoding="utf-8") as f:
                         json.dump(data, f, indent=2)
                     return data
         except Exception:

@@ -36,7 +36,7 @@ def _confirm_existing_build_replacement(
 
     resolved_output = output.resolve()
     if resolved_output in {
-        Path("/"),
+        Path(resolved_output.anchor),
         Path.home().resolve(),
         source_game_dir.resolve(),
     }:
@@ -286,15 +286,15 @@ def setup_license(username: str, password: str, serial: str) -> None:
 
     # If any Unity Editor is present locally, attempt immediate activation
     mgr = UnityManager()
-    editors = list(mgr.editors_dir.glob("*/Editor/Unity"))
+    bin_name = "Unity.exe" if sys.platform == "win32" else "Unity"
+    editors = list(mgr.editors_dir.glob(f"*/Editor/{bin_name}"))
     if editors:
         target_editor = editors[0]
-        console.print(f"[cyan]Activating local Unity installation at {target_editor}...[/cyan]")
-        success = UnityLicenseManager.activate_with_credentials(target_editor, username, password, serial)
-        if success:
-            console.print("[bold green]License activated successfully![/bold green]")
+        console.print(f"[dim]Found local Unity installation at {target_editor}.[/dim]")
+        if UnityLicenseManager.is_licensed(target_editor):
+            console.print("[bold green]Unity Editor is already licensed![/bold green]")
         else:
-            console.print("[yellow]Activation command completed. Verify with Unity Hub if needed.[/yellow]")
+            console.print("[yellow]Run 'uaporter port' to activate your free Personal license via Unity Hub or manual .ulf file.[/yellow]")
     else:
         console.print("[dim]No local Unity Editor found yet. Credentials will be used when Unity is downloaded during porting.[/dim]")
 
@@ -335,7 +335,12 @@ def doctor(repair: bool) -> None:
         sys_table.add_row("OpenJDK / Java", "[red]Missing ❌[/red]", "Install OpenJDK 17 or configure JAVA_HOME")
 
     # Android SDK
-    android_sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or str(Path.home() / ".local" / "share" / "android-toolchain" / "android-sdk")
+    default_sdk = (
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Android" / "Sdk"
+        if sys.platform == "win32"
+        else Path.home() / ".local" / "share" / "android-toolchain" / "android-sdk"
+    )
+    android_sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or str(default_sdk)
     sdk_path = Path(android_sdk)
     if sdk_path.is_dir() and (sdk_path / "platform-tools").is_dir():
         sys_table.add_row("Android SDK", "[green]Configured ✅[/green]", str(sdk_path))
@@ -343,8 +348,9 @@ def doctor(repair: bool) -> None:
         sys_table.add_row("Android SDK", "[yellow]Not detected[/yellow]", str(sdk_path))
 
     # AssetRipper
+    from .toolchain.assetripper import AssetRipperManager
     cache_mgr = CacheManager()
-    ripper_bin = cache_mgr.get_assetripper_dir() / ("AssetRipper.GUI.Free" if sys.platform != "win32" else "AssetRipper.GUI.Free.exe")
+    ripper_bin = AssetRipperManager(cache_mgr).binary_path
     if ripper_bin.is_file():
         sys_table.add_row("AssetRipper", "[green]Installed ✅[/green]", str(ripper_bin))
     else:

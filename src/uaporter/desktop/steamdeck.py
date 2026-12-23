@@ -39,7 +39,7 @@ else
 fi
 """
 
-    with open(wrapper_path, "w", encoding="utf-8") as f:
+    with open(wrapper_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(script_content)
 
     os.chmod(wrapper_path, 0o755)
@@ -66,7 +66,7 @@ Type=Application
 Categories=Game;
 """
 
-    with open(desktop_file, "w", encoding="utf-8") as f:
+    with open(desktop_file, "w", encoding="utf-8", newline="\n") as f:
         f.write(content)
 
     os.chmod(desktop_file, 0o755)

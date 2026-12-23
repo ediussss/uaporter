@@ -354,10 +354,13 @@ class UnityManager:
 
         editor_url, android_url = urls
         target_dir = self.editors_dir / str(version)
+        import platform
+        is_windows = platform.system() == "Windows"
+        bin_name = "Unity.exe" if is_windows else "Unity"
 
         # Check if target directory has a broken installation
         needs_editor = True
-        editor_bin = target_dir / "Editor" / "Unity"
+        editor_bin = target_dir / "Editor" / bin_name
         if editor_bin.is_file():
             ok, _ = self.verify_editor(editor_bin)
             if ok:
@@ -365,6 +368,33 @@ class UnityManager:
             else:
                 console.print(f"[yellow]Corrupted Unity {version} detected at {target_dir}. Cleaning up...[/yellow]")
                 shutil.rmtree(target_dir, ignore_errors=True)
+
+        if is_windows and editor_url.lower().endswith(".exe"):
+            installer_path = self.cache_mgr.cache_dir / f"Unity-{version}.exe"
+            if needs_editor:
+                if not installer_path.is_file() or not self.is_archive_valid(installer_path):
+                    console.print(f"[bold cyan]Downloading Unity Editor {version} Windows installer...[/bold cyan]")
+                    self._download_file(editor_url, installer_path)
+                console.print(f"[bold cyan]Installing Unity Editor {version} to {target_dir}...[/bold cyan]")
+                target_dir.mkdir(parents=True, exist_ok=True)
+                subprocess.run([str(installer_path), "/S", f"/D={target_dir}"], check=True)
+                ok, reason = self.verify_binary_integrity(editor_bin)
+                if not ok:
+                    raise RuntimeError(f"Installed Unity binary failed integrity check: {reason}")
+                (target_dir / INSTALL_MARKER_NAME).write_text(f"{editor_bin.stat().st_size}\n", encoding="utf-8")
+
+            if include_android and not playback_dir.is_dir() and android_url:
+                android_exe = self.cache_mgr.cache_dir / f"Unity-Android-{version}.exe"
+                if not android_exe.is_file() or not self.is_archive_valid(android_exe):
+                    console.print(f"[bold cyan]Downloading Android Support Module for Unity {version}...[/bold cyan]")
+                    self._download_file(android_url, android_exe)
+                console.print("[bold cyan]Installing Android Module...[/bold cyan]")
+                subprocess.run([str(android_exe), "/S", f"/D={target_dir}"], check=True)
+
+            if editor_bin.is_file():
+                console.print(f"[bold green]Unity {version} configured successfully![/bold green]")
+                return editor_bin
+            raise RuntimeError(f"Unity executable not found after installing to {target_dir}")
 
         archive_path = self.cache_mgr.cache_dir / f"Unity-{version}.tar.xz"
 

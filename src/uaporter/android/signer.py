@@ -2,8 +2,46 @@
 
 from __future__ import annotations
 from pathlib import Path
+import os
 import subprocess
 import shutil
+
+
+def _find_android_tool(name: str) -> str | None:
+    """Locate keytool, jarsigner, or apksigner on PATH or in Android SDK / JDK homes."""
+    found = shutil.which(name)
+    if found:
+        return found
+
+    exts = (".bat", ".exe", "") if os.name == "nt" else ("",)
+    candidates: list[Path] = []
+
+    java_home = os.environ.get("JAVA_HOME")
+    if java_home:
+        candidates.append(Path(java_home) / "bin")
+
+    sdk_roots = [
+        os.environ.get("ANDROID_HOME"),
+        os.environ.get("ANDROID_SDK_ROOT"),
+        str(Path(os.environ.get("LOCALAPPDATA", "")) / "Android" / "Sdk") if os.name == "nt" else None,
+        str(Path.home() / "Android" / "Sdk"),
+    ]
+    for root_str in sdk_roots:
+        if not root_str:
+            continue
+        bt_dir = Path(root_str) / "build-tools"
+        if bt_dir.is_dir():
+            for ver_dir in sorted(bt_dir.iterdir(), reverse=True):
+                if ver_dir.is_dir():
+                    candidates.append(ver_dir)
+
+    for directory in candidates:
+        for ext in exts:
+            tool = directory / f"{name}{ext}"
+            if tool.is_file():
+                return str(tool)
+
+    return None
 
 
 def ensure_debug_keystore(keystore_path: Path) -> Path:
@@ -13,7 +51,7 @@ def ensure_debug_keystore(keystore_path: Path) -> Path:
 
     keystore_path.parent.mkdir(parents=True, exist_ok=True)
     
-    keytool = shutil.which("keytool")
+    keytool = _find_android_tool("keytool")
     if not keytool:
         raise RuntimeError("keytool (OpenJDK) is not installed or not in PATH.")
 
@@ -38,7 +76,7 @@ def sign_apk(apk_path: Path, keystore_path: Path) -> bool:
     if not apk_path.is_file():
         raise FileNotFoundError(f"Target APK does not exist: {apk_path}")
 
-    apksigner = shutil.which("apksigner")
+    apksigner = _find_android_tool("apksigner")
     if apksigner:
         cmd = [
             apksigner, "sign",
@@ -51,7 +89,7 @@ def sign_apk(apk_path: Path, keystore_path: Path) -> bool:
         subprocess.run(cmd, check=True)
         return True
 
-    jarsigner = shutil.which("jarsigner")
+    jarsigner = _find_android_tool("jarsigner")
     if jarsigner:
         cmd = [
             jarsigner,
