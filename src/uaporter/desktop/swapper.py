@@ -130,9 +130,10 @@ def swap_to_linux(
         output_dir.mkdir(parents=True, exist_ok=True)
 
         # 2. Copy game Data directory
-        if dest_data_dir.exists():
-            shutil.rmtree(dest_data_dir)
-        shutil.copytree(report.data_dir, dest_data_dir)
+        with console.status(f"[cyan]Copying {report.data_dir.name}...[/cyan]"):
+            if dest_data_dir.exists():
+                shutil.rmtree(dest_data_dir)
+            shutil.copytree(report.data_dir, dest_data_dir)
         created_paths.append(dest_data_dir)
 
         # 3. Copy any non-data files (e.g. streaming assets or subdirs, excluding windows exe)

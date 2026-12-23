@@ -83,7 +83,8 @@ def decompile_game(
         "analyzing assemblies, packages, scenes, and shaders...[/cyan]"
     )
     patch_started = time.monotonic()
-    patches = patch_decompiled_project(output_project_path, report.data_dir)
+    with console.status(f"[cyan]Patching {asset_count:,} project files (assemblies, packages, scenes, shaders)...[/cyan]"):
+        patches = patch_decompiled_project(output_project_path, report.data_dir)
     console.print(
         f"[green]Project preparation finished in "
         f"{time.monotonic() - patch_started:.1f}s.[/green]"

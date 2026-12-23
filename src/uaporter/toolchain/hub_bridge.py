@@ -26,40 +26,59 @@ class UnityHubBridge:
 
         system = platform.system()
         if system == "Windows":
+            from rich.progress import Progress, BarColumn, DownloadColumn, SpinnerColumn, TextColumn, TimeElapsedColumn, TransferSpeedColumn
+
             url = "https://public-cdn.cloud.unity3d.com/hub/prod/UnityHubSetup-x64.exe"
             cache_mgr = CacheManager()
             installer = cache_mgr.cache_dir / "UnityHubSetup-x64.exe"
-            c.print("[bold cyan]Downloading Unity Hub for Windows...[/bold cyan]")
             part = installer.with_name(f"{installer.name}.part")
             try:
                 with httpx.stream("GET", url, follow_redirects=True, timeout=180.0) as resp:
                     resp.raise_for_status()
-                    with open(part, "wb") as f:
-                        for chunk in resp.iter_bytes(chunk_size=1024 * 64):
-                            f.write(chunk)
+                    total = int(resp.headers.get("content-length", 0))
+                    with Progress(
+                        TextColumn("[bold cyan]{task.description}[/bold cyan]"),
+                        BarColumn(),
+                        DownloadColumn(),
+                        TransferSpeedColumn(),
+                        console=c,
+                    ) as progress:
+                        task = progress.add_task("Downloading Unity Hub", total=total)
+                        with open(part, "wb") as f:
+                            for chunk in resp.iter_bytes(chunk_size=1024 * 64):
+                                f.write(chunk)
+                                progress.update(task, advance=len(chunk))
                 part.replace(installer)
             finally:
                 if part.exists():
                     part.unlink(missing_ok=True)
 
-            c.print("[bold cyan]Installing Unity Hub silently...[/bold cyan]")
-            try:
-                subprocess.run([str(installer), "/S"], check=True)
-            except OSError as exc:
-                if getattr(exc, "winerror", None) != 740:
-                    raise
-                c.print("[yellow]Unity Hub installer requires administrator approval (UAC)...[/yellow]")
-                ps_exe = str(installer).replace("'", "''")
-                ps_cmd = (
-                    f"$p = Start-Process -FilePath '{ps_exe}' -ArgumentList @('/S') "
-                    f"-Verb RunAs -Wait -PassThru; exit $p.ExitCode"
-                )
-                res = subprocess.run(
-                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
-                    check=False,
-                )
-                if res.returncode != 0:
-                    raise RuntimeError(f"Unity Hub installer failed or was cancelled (exit code {res.returncode}).")
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[bold cyan]{task.description}[/bold cyan]"),
+                TimeElapsedColumn(),
+                console=c,
+            ) as progress:
+                progress.add_task("Installing Unity Hub silently...")
+                try:
+                    subprocess.run([str(installer), "/S"], check=True)
+                except OSError as exc:
+                    if getattr(exc, "winerror", None) != 740:
+                        raise
+                    progress.stop()
+                    c.print("[yellow]Unity Hub installer requires administrator approval (UAC)...[/yellow]")
+                    ps_exe = str(installer).replace("'", "''")
+                    ps_cmd = (
+                        f"$p = Start-Process -FilePath '{ps_exe}' -ArgumentList @('/S') "
+                        f"-Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+                    )
+                    with c.status("[bold cyan]Waiting for elevated Unity Hub installer...[/bold cyan]"):
+                        res = subprocess.run(
+                            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                            check=False,
+                        )
+                    if res.returncode != 0:
+                        raise RuntimeError(f"Unity Hub installer failed or was cancelled (exit code {res.returncode}).")
             return UnityHubBridge.find_hub_binary()
 
         if system == "Linux":

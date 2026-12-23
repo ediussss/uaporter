@@ -118,8 +118,9 @@ class UnityLicenseManager:
         import webbrowser
 
         c = console or Console()
-        c.print("[cyan]Verifying Unity Editor license status...[/cyan]")
-        if UnityLicenseManager.is_licensed(unity_editor_path):
+        with c.status("[cyan]Verifying Unity Editor license status...[/cyan]"):
+            licensed = UnityLicenseManager.is_licensed(unity_editor_path)
+        if licensed:
             c.print("[bold green]✓ Unity Editor is licensed.[/bold green]")
             return True
 

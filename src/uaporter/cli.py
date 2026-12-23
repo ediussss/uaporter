@@ -311,9 +311,9 @@ def port(
             cache_mgr = CacheManager()
             keystore_path = cache_mgr.root_dir / "debug.keystore"
             try:
-                console.print("[cyan]Signing APK with debug keystore...[/cyan]")
-                ensure_debug_keystore(keystore_path)
-                sign_apk(apk_dest, keystore_path)
+                with console.status("[cyan]Signing APK with debug keystore...[/cyan]"):
+                    ensure_debug_keystore(keystore_path)
+                    sign_apk(apk_dest, keystore_path)
                 console.print(f"[bold green]✓ Signed APK ready for sideloading: {apk_dest}[/bold green]")
             except Exception as e:
                 console.print(f"[yellow]Note on signing: {e}. Unsigned APK is at {apk_dest}[/yellow]")
