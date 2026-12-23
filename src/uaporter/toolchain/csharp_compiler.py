@@ -208,6 +208,28 @@ class UnityCSharpCompiler:
         if ugui_candidates:
             refs.append(ugui_candidates[0])
 
+        # Unity 2021.2+ (including 2022/2023/Unity 6) reference netstandard 2.1 from NetStandard/ref/
+        if not any(r.name.lower() == "netstandard.dll" for r in refs):
+            ns_ref = self.data_dir / "NetStandard" / "ref" / "2.1.0" / "netstandard.dll"
+            if ns_ref.is_file():
+                refs.append(ns_ref)
+                shims_netfx = self.data_dir / "NetStandard" / "compat" / "2.1.0" / "shims" / "netfx"
+                if shims_netfx.is_dir():
+                    refs.extend(sorted(shims_netfx.glob("*.dll")))
+                shims_ns = self.data_dir / "NetStandard" / "compat" / "2.1.0" / "shims" / "netstandard"
+                if shims_ns.is_dir():
+                    refs.extend(sorted(shims_ns.glob("*.dll")))
+            else:
+                for ns_rel in (
+                    "NetStandard/ref/2.0.0/netstandard.dll",
+                    "MonoBleedingEdge/lib/mono/4.8-api/Facades/netstandard.dll",
+                    "MonoBleedingEdge/lib/mono/4.7.1-api/Facades/netstandard.dll",
+                ):
+                    ns_cand = self.data_dir / ns_rel
+                    if ns_cand.is_file():
+                        refs.append(ns_cand)
+                        break
+
         return refs
 
     def compile(
