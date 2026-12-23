@@ -13,6 +13,86 @@ class UnityHubBridge:
     """Discovers Unity Hub, lists installed editors, and launches builds with user's active Hub session."""
 
     @staticmethod
+    def install_hub(console=None) -> Path | None:
+        """Download and install Unity Hub automatically on Windows or Linux."""
+        import httpx
+        from rich.console import Console
+        from .cache import CacheManager
+
+        c = console or Console()
+        existing = UnityHubBridge.find_hub_binary()
+        if existing:
+            return existing
+
+        system = platform.system()
+        if system == "Windows":
+            url = "https://public-cdn.cloud.unity3d.com/hub/prod/UnityHubSetup-x64.exe"
+            cache_mgr = CacheManager()
+            installer = cache_mgr.cache_dir / "UnityHubSetup-x64.exe"
+            c.print("[bold cyan]Downloading Unity Hub for Windows...[/bold cyan]")
+            part = installer.with_name(f"{installer.name}.part")
+            try:
+                with httpx.stream("GET", url, follow_redirects=True, timeout=180.0) as resp:
+                    resp.raise_for_status()
+                    with open(part, "wb") as f:
+                        for chunk in resp.iter_bytes(chunk_size=1024 * 64):
+                            f.write(chunk)
+                part.replace(installer)
+            finally:
+                if part.exists():
+                    part.unlink(missing_ok=True)
+
+            c.print("[bold cyan]Installing Unity Hub silently...[/bold cyan]")
+            try:
+                subprocess.run([str(installer), "/S"], check=True)
+            except OSError as exc:
+                if getattr(exc, "winerror", None) != 740:
+                    raise
+                c.print("[yellow]Unity Hub installer requires administrator approval (UAC)...[/yellow]")
+                ps_exe = str(installer).replace("'", "''")
+                ps_cmd = (
+                    f"$p = Start-Process -FilePath '{ps_exe}' -ArgumentList @('/S') "
+                    f"-Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+                )
+                res = subprocess.run(
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+                    check=False,
+                )
+                if res.returncode != 0:
+                    raise RuntimeError(f"Unity Hub installer failed or was cancelled (exit code {res.returncode}).")
+            return UnityHubBridge.find_hub_binary()
+
+        if system == "Linux":
+            if shutil.which("flatpak"):
+                c.print("[bold cyan]Installing Unity Hub via Flatpak...[/bold cyan]")
+                res = subprocess.run(
+                    ["flatpak", "install", "-y", "--user", "flathub", "com.unity.UnityHub"],
+                    check=False,
+                )
+                if res.returncode == 0:
+                    return UnityHubBridge.find_hub_binary()
+            if shutil.which("apt-get") and shutil.which("curl"):
+                c.print("[bold cyan]Installing Unity Hub via official Unity apt repository...[/bold cyan]")
+                shell_cmd = (
+                    "sudo sh -c '"
+                    "install -d -m 0755 /etc/apt/keyrings && "
+                    "curl -fsSL https://hub.unity3d.com/linux/keys/public | gpg --dearmor -o /etc/apt/keyrings/unityhub.gpg && "
+                    "echo \"deb [signed-by=/etc/apt/keyrings/unityhub.gpg] https://hub.unity3d.com/linux/repos/deb stable main\" "
+                    "> /etc/apt/sources.list.d/unityhub.list && "
+                    "apt-get update && apt-get install -y unityhub'"
+                )
+                res = subprocess.run(["sh", "-c", shell_cmd], check=False)
+                if res.returncode == 0:
+                    return UnityHubBridge.find_hub_binary()
+            c.print(
+                "[yellow]Could not auto-install Unity Hub on this Linux distribution. "
+                "Please install it from https://unity.com/download (or via Flatpak: com.unity.UnityHub).[/yellow]"
+            )
+            return None
+
+        return None
+
+    @staticmethod
     def find_hub_binary() -> Path | None:
         """Locate unityhub / Unity Hub executable on Linux, Windows, or Mac."""
         system = platform.system()

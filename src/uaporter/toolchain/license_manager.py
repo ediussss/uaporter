@@ -131,6 +131,15 @@ class UnityLicenseManager:
 
         from .hub_bridge import UnityHubBridge
         hub_bin = UnityHubBridge.find_hub_binary()
+        if not hub_bin:
+            c.print("[yellow]Unity Hub is not installed on this machine.[/yellow]")
+            if click.confirm("Would you like UAPorter to download and install Unity Hub now (needed for free Personal license)?", default=True):
+                try:
+                    hub_bin = UnityHubBridge.install_hub(console=c)
+                    if hub_bin:
+                        c.print(f"[bold green]✓ Unity Hub installed at:[/bold green] {hub_bin}")
+                except Exception as exc:
+                    c.print(f"[bold red]Failed to install Unity Hub automatically:[/bold red] {exc}")
         if hub_bin:
             c.print(f"[bold cyan]Unity Hub detected at:[/bold cyan] {hub_bin}")
             launch_hub = click.confirm("Would you like UAPorter to open Unity Hub for you now?", default=True)
