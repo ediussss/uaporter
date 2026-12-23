@@ -34,7 +34,11 @@ def decompile_game(
     existing_project = None
     if not force_decompile:
         # Check if an already decompiled project exists in output_project_path or nested ExportedProject
-        candidates = [output_project_path, output_project_path / "ExportedProject"]
+        candidates = [
+            output_project_path,
+            output_project_path / "ExportedProject",
+            output_project_path / "ExportedProject" / "ExportedProject",
+        ]
         for cand in candidates:
             if (cand / "ProjectSettings" / "ProjectVersion.txt").is_file() and (cand / "Assets").is_dir():
                 existing_project = cand

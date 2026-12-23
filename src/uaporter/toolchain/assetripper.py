@@ -171,8 +171,10 @@ class AssetRipperManager:
         port = _find_free_port()
         base_url = f"http://127.0.0.1:{port}"
         log_path = output_project_path / "assetripper.log"
-        # Export into a subfolder so AssetRipper's non-empty directory wipe never deletes our log file.
-        export_target = output_project_path / "ExportedProject"
+        # Export into a staging subfolder so AssetRipper's non-empty directory wipe never
+        # deletes our log file, and unwrap AssetRipper's own ExportedProject/ folder afterward.
+        export_target = output_project_path / "_assetripper_export"
+        final_project = output_project_path / "ExportedProject"
         self.last_log_path = log_path
         self.last_error_summary = ""
         error_lines: list[str] = []
@@ -273,7 +275,18 @@ class AssetRipperManager:
                 tail_thread.join(timeout=2.0)
 
             ok = _has_exported_assets(export_target)
-            if not ok and error_lines:
+            if ok:
+                nested_proj = export_target / "ExportedProject"
+                if (nested_proj / "Assets").is_dir():
+                    if final_project.exists():
+                        shutil.rmtree(final_project, ignore_errors=True)
+                    shutil.move(str(nested_proj), str(final_project))
+                    shutil.rmtree(export_target, ignore_errors=True)
+                elif (export_target / "Assets").is_dir():
+                    if final_project.exists():
+                        shutil.rmtree(final_project, ignore_errors=True)
+                    shutil.move(str(export_target), str(final_project))
+            elif error_lines:
                 self.last_error_summary = " | ".join(error_lines[-5:])
             return ok
         finally:

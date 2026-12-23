@@ -267,18 +267,20 @@ class UnityCSharpCompiler:
         if extra_references:
             ref_files.extend(extra_references)
 
-        ref_args = [f"-r:{str(r)}" for r in ref_files if r.is_file()]
-        source_args = [str(s) for s in valid_sources]
-
-        cmd = [
-            *self.compiler_cmd,
+        # Use a response file (@args.rsp) so large reference lists (e.g. Unity 6 +
+        # NetStandard 2.1 shims) never hit the Windows 32 KB CreateProcess limit.
+        rsp_lines = [
             "-target:library",
-            f"-out:{str(output_dll)}",
+            f'-out:"{str(output_dll)}"',
             f"-define:{';'.join(defines)}",
             "-nowarn:CS0162,CS0219",
-            *ref_args,
-            *source_args,
+            *(f'-r:"{str(r)}"' for r in ref_files if r.is_file()),
+            *(f'"{str(s)}"' for s in valid_sources),
         ]
+        rsp_path = output_dll.with_suffix(output_dll.suffix + ".rsp")
+        rsp_path.write_text("\n".join(rsp_lines) + "\n", encoding="utf-8")
+
+        cmd = [*self.compiler_cmd, f"@{str(rsp_path)}"]
 
         env = os.environ.copy()
         env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "1"
@@ -300,6 +302,11 @@ class UnityCSharpCompiler:
                 raw_output="",
                 error_message=f"Failed to run C# compiler: {exc}",
             )
+        finally:
+            try:
+                rsp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
         raw = res.stdout + ("\n" + res.stderr if res.stderr else "")
         diagnostics = [line.strip() for line in raw.splitlines() if line.strip()]

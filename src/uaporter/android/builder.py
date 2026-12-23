@@ -290,7 +290,7 @@ def _self_heal_compile_errors(log_file_path: Path, project_path: Path, original_
         remedies.extend(clean_duplicate_package_assemblies(project_path))
 
     # 7. Native Alembic abci P/Invoke missing -> add official package
-    if "abci" in log or "DllNotFoundException: abci" in log:
+    if re.search(r"DllNotFoundException:\s*abci\b", log):
         manifest_file = project_path / "Packages" / "manifest.json"
         if manifest_file.is_file():
             try:
@@ -307,7 +307,10 @@ def _self_heal_compile_errors(log_file_path: Path, project_path: Path, original_
                 pass
 
     # 8. Missing Unity.Timeline referenced by plugins (e.g. Cinemachine)
-    if "Unity.Timeline" in log and ("is referenced by" in log or "could not be found" in log):
+    if (
+        re.search(r"The Assembly Unity\.Timeline (?:is referenced by|could not be found)", log)
+        or re.search(r"error CS0246:.*'Unity\.Timeline", log)
+    ):
         manifest_file = project_path / "Packages" / "manifest.json"
         if manifest_file.is_file():
             try:
