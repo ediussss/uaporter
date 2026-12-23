@@ -14,6 +14,7 @@ from .plugin_inspector import inspect_plugins
 from .shader_detector import (
     detect_shader_platforms,
     format_shader_platforms,
+    ANDROID_SUPPORTED_SHADER_PLATFORMS,
     LINUX_SUPPORTED_SHADER_PLATFORMS,
 )
 
@@ -59,12 +60,27 @@ def scan_game_directory(game_path: Path) -> ScanReport:
         else:
             warnings.append("Game uses IL2CPP backend. Android decompilation is not supported (Desktop only).")
 
-    if shader_platforms and not (shader_platforms & LINUX_SUPPORTED_SHADER_PLATFORMS):
-        warnings.append(
-            f"Compiled shaders only target ({format_shader_platforms(shader_platforms)}). "
-            "Native Linux runtime swap requires OpenGL or Vulkan bytecode. "
-            "A full rebuild or decompilation is recommended for graphical rendering on Linux."
-        )
+    if shader_platforms:
+        has_linux_shaders = bool(shader_platforms & LINUX_SUPPORTED_SHADER_PLATFORMS)
+        has_android_shaders = bool(shader_platforms & ANDROID_SUPPORTED_SHADER_PLATFORMS)
+        if not has_linux_shaders and not has_android_shaders:
+            warnings.append(
+                f"Compiled shaders only target ({format_shader_platforms(shader_platforms)}). "
+                "Linux needs OpenGL/Vulkan and Android needs OpenGL ES/Vulkan. "
+                "A full Unity rebuild (decompilation + recompile) will be used for both targets."
+            )
+        elif not has_linux_shaders:
+            warnings.append(
+                f"Compiled shaders only target ({format_shader_platforms(shader_platforms)}). "
+                "Native Linux runtime swap requires OpenGL or Vulkan bytecode; "
+                "a full Unity rebuild will be used for Linux."
+            )
+        elif not has_android_shaders:
+            warnings.append(
+                f"Compiled shaders only target ({format_shader_platforms(shader_platforms)}). "
+                "Android requires OpenGL ES or Vulkan bytecode; "
+                "a full Unity rebuild will be used for Android."
+            )
 
     for p in plugins:
         if p.status == PluginStatus.BLOCKING:

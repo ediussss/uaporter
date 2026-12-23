@@ -129,3 +129,21 @@ def test_cli_exposes_legacy_ripper_and_skip_sign_flags():
     assert res.exit_code == 0
     assert "--legacy-ripper" in res.output
     assert "--skip-sign" in res.output
+
+
+def test_run_windows_installer_elevates_on_winerror_740(tmp_path: Path):
+    from uaporter.toolchain.unity_manager import UnityManager
+
+    installer = tmp_path / "Unity-2022.3.62f3.exe"
+    installer.touch()
+
+    err = OSError("elevation required")
+    err.winerror = 740
+
+    with patch("subprocess.run", side_effect=[err, MagicMock(returncode=0)]) as run_mock:
+        UnityManager._run_windows_installer(installer, str(tmp_path / "Unity"))
+
+    assert run_mock.call_count == 2
+    ps_cmd = run_mock.call_args_list[1][0][0]
+    assert ps_cmd[0] == "powershell"
+    assert "-Verb RunAs" in ps_cmd[-1]

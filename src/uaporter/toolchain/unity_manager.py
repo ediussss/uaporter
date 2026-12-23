@@ -356,6 +356,40 @@ class UnityManager:
             )
         return None
 
+    @staticmethod
+    def _run_windows_installer(installer_path: Path, nsis_dest: str) -> None:
+        """Run a silent Unity NSIS installer on Windows, elevating via UAC on WinError 740."""
+        args = ["/S", f"/D={nsis_dest}"]
+        try:
+            subprocess.run([str(installer_path), *args], check=True)
+            return
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 740:
+                raise
+
+        console.print(
+            "[yellow]Unity installer requires administrator privileges (UAC). "
+            "Approve the Windows prompt to continue...[/yellow]"
+        )
+        # Escape single quotes for PowerShell single-quoted string literals.
+        ps_exe = str(installer_path).replace("'", "''")
+        ps_dest = nsis_dest.replace("'", "''")
+        ps_cmd = (
+            f"$p = Start-Process -FilePath '{ps_exe}' "
+            f"-ArgumentList @('/S', '/D={ps_dest}') "
+            f"-Verb RunAs -Wait -PassThru; "
+            f"exit $p.ExitCode"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"Elevated Unity installer '{installer_path.name}' failed or was cancelled "
+                f"(exit code {res.returncode})."
+            )
+
     def install_editor(
         self,
         version: UnityVersion,
@@ -413,7 +447,7 @@ class UnityManager:
                     self._download_file(editor_url, installer_path)
                 console.print(f"[bold cyan]Installing Unity Editor {version} to {target_dir}...[/bold cyan]")
                 target_dir.mkdir(parents=True, exist_ok=True)
-                subprocess.run([str(installer_path), "/S", f"/D={nsis_dest}"], check=True)
+                self._run_windows_installer(installer_path, nsis_dest)
                 ok, reason = self.verify_binary_integrity(editor_bin)
                 if not ok:
                     raise RuntimeError(f"Installed Unity binary failed integrity check: {reason}")
@@ -425,7 +459,7 @@ class UnityManager:
                     console.print(f"[bold cyan]Downloading Android Support Module for Unity {version}...[/bold cyan]")
                     self._download_file(android_url, android_exe)
                 console.print("[bold cyan]Installing Android Module...[/bold cyan]")
-                subprocess.run([str(android_exe), "/S", f"/D={nsis_dest}"], check=True)
+                self._run_windows_installer(android_exe, nsis_dest)
 
             if include_linux and not linux_playback_dir.is_dir():
                 linux_url = self.resolve_linux_support_url(version)
@@ -435,7 +469,7 @@ class UnityManager:
                         console.print(f"[bold cyan]Downloading Linux Build Support (Mono) for Unity {version}...[/bold cyan]")
                         self._download_file(linux_url, linux_exe)
                     console.print("[bold cyan]Installing Linux Build Support Module...[/bold cyan]")
-                    subprocess.run([str(linux_exe), "/S", f"/D={nsis_dest}"], check=True)
+                    self._run_windows_installer(linux_exe, nsis_dest)
 
             if editor_bin.is_file():
                 console.print(f"[bold green]Unity {version} configured successfully![/bold green]")
