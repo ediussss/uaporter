@@ -43,22 +43,41 @@ class UnityLicenseManager:
 
     @staticmethod
     def is_licensed(unity_editor_path: Path) -> bool:
-        """Check if Unity Editor is licensed (checks local .ulf first, then tests binary)."""
+        """Check if Unity Editor is licensed (checks local license files first, then tests binary)."""
         if UnityLicenseManager.get_system_license_file():
             return True
 
+        import tempfile
         from .env import get_unity_env
-        cmd = [
-            str(unity_editor_path),
-            "-batchmode",
-            "-nographics",
-            "-quit"
-        ]
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=get_unity_env())
-        output = (res.stderr + res.stdout).lower()
-        if "no valid unity license" in output or "failed to activate" in output or "missing or bad username" in output:
-            return False
-        return True
+
+        with tempfile.NamedTemporaryFile(suffix=".log", delete=False) as tf:
+            temp_log = Path(tf.name)
+        try:
+            cmd = [
+                str(unity_editor_path),
+                "-batchmode",
+                "-nographics",
+                "-quit",
+                "-logFile", str(temp_log),
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=get_unity_env())
+            log_text = temp_log.read_text(encoding="utf-8", errors="ignore") if temp_log.is_file() else ""
+            output = (res.stderr + "\n" + res.stdout + "\n" + log_text).lower()
+            license_errors = (
+                "no valid unity",
+                "no ulf license found",
+                "failed to activate",
+                "missing or bad username",
+                "0 free entitlements",
+            )
+            if any(err in output for err in license_errors):
+                return False
+            return res.returncode == 0
+        finally:
+            try:
+                temp_log.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     @staticmethod
     def create_activation_file(unity_editor_path: Path, output_dir: Path) -> Path | None:

@@ -140,6 +140,7 @@ _DIAGNOSTIC_MARKERS = (
     "Gradle build failed",
     "Android SDK",
     "NDK",
+    "No valid Unity",
 )
 
 
